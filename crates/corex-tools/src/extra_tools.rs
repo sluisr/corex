@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -276,7 +276,9 @@ impl Tool for WriteTodosTool {
     }
 
     fn description(&self) -> &'static str {
-        "Maintains an internal list of subtasks/todos. The model uses this to track its own progress."
+        "Tracks a checklist of 3-12 distinct steps for complex multi-phase tasks. \
+Skip for 1-2 step requests, simple lookups, or pure questions. \
+Always send the full list, batch updates in parallel with the next tool call instead of spending dedicated turns, and avoid updating on minor sub-actions."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -322,12 +324,15 @@ impl Tool for WriteTodosTool {
             }
         }
 
-        let content = serde_json::to_string_pretty(todos_val)?;
-        if let Err(e) = write_workspace_corex_json(&context.workspace_dir, "todos.json", &content) {
-            return Ok(ToolOutput::error(format!("Failed to write todos: {}", e)));
+        let summary = format!("Checklist updated ({} steps).", items.len());
+        static IN_MEMORY_TODOS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, serde_json::Value>>> =
+            std::sync::OnceLock::new();
+        let store = IN_MEMORY_TODOS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut guard) = store.lock() {
+            guard.insert(context.workspace_dir.clone(), todos_val.clone());
         }
 
-        Ok(ToolOutput::success("Todos successfully updated and saved in todos.json"))
+        Ok(ToolOutput::success_with_summary(summary.clone(), summary))
     }
 }
 
@@ -371,44 +376,12 @@ impl Tool for ActivateSkillTool {
             return Ok(ToolOutput::error(format!("Invalid skill name '{}'.", name)));
         }
 
-        // Search precedence: 1. Workspace .agents/skills 2. Workspace .corex/skills 3. Global ~/.agents/skills 4. Global ~/.corex/skills
         let home_dir = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-        let candidates = [
-            (
-                context.workspace_dir.join(".agents").join("skills"),
-                context.workspace_dir.join(".agents").join("skills").join(name).join("SKILL.md"),
-            ),
-            (
-                context.workspace_dir.join(".corex").join("skills"),
-                context.workspace_dir.join(".corex").join("skills").join(name).join("SKILL.md"),
-            ),
-            (
-                home_dir.as_ref().map(|h| h.join(".agents").join("skills")).unwrap_or_default(),
-                home_dir
-                    .as_ref()
-                    .map(|h| h.join(".agents").join("skills").join(name).join("SKILL.md"))
-                    .unwrap_or_default(),
-            ),
-            (
-                home_dir.as_ref().map(|h| h.join(".corex").join("skills")).unwrap_or_default(),
-                home_dir
-                    .as_ref()
-                    .map(|h| h.join(".corex").join("skills").join(name).join("SKILL.md"))
-                    .unwrap_or_default(),
-            ),
-        ];
-
-        for (base_root, path) in &candidates {
-            if !path.as_os_str().is_empty()
-                && path.exists()
-                && crate::fs_tools::is_within_workspace(path, base_root)
-                && !crate::fs_tools::is_sensitive_system_path(path)
-            {
-                match fs::read_to_string(path) {
-                    Ok(content) => return Ok(ToolOutput::success(content)),
-                    Err(e) => return Ok(ToolOutput::error(format!("Failed to read skill {}: {}", name, e))),
-                }
-            }
+        if let Some(found) = find_skill_file(&context.workspace_dir, home_dir.as_deref(), name) {
+            return Ok(match found {
+                Ok(content) => ToolOutput::success(content),
+                Err(e) => ToolOutput::error(e),
+            });
         }
 
         // Built-in skills fallback (always available anywhere)
@@ -418,6 +391,50 @@ impl Tool for ActivateSkillTool {
 
         Ok(ToolOutput::error(format!("Skill '{}' not found in .agents/skills, .corex/skills or built-in skills", name)))
     }
+}
+
+fn skill_roots(workspace_dir: &Path, home_dir: Option<&Path>) -> Vec<PathBuf> {
+    [
+        Some(workspace_dir.join(".agents").join("skills")),
+        Some(workspace_dir.join(".corex").join("skills")),
+        home_dir.map(|h| h.join(".agents").join("skills")),
+        home_dir.map(|h| h.join(".corex").join("skills")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// `.corex/skills/<skill>/SKILL.md` is the only `.corex` path exempt from the credential-dir denylist.
+fn is_corex_skill_file(path: &Path) -> bool {
+    let Ok(canon) = path.canonicalize() else {
+        return false;
+    };
+    if canon.file_name().map_or(true, |file| file != "SKILL.md") {
+        return false;
+    }
+    let Some(skills_root) = canon.parent().and_then(Path::parent) else {
+        return false;
+    };
+    skills_root.file_name().map_or(false, |dir| dir == "skills")
+        && skills_root
+            .parent()
+            .and_then(Path::file_name)
+            .map_or(false, |dir| dir == ".corex")
+}
+
+fn find_skill_file(workspace_dir: &Path, home_dir: Option<&Path>, name: &str) -> Option<Result<String, String>> {
+    for root in skill_roots(workspace_dir, home_dir) {
+        let path = root.join(name).join("SKILL.md");
+        if !path.exists() || !crate::fs_tools::is_within_workspace(&path, &root) {
+            continue;
+        }
+        if crate::fs_tools::is_sensitive_system_path(&path) && !is_corex_skill_file(&path) {
+            continue;
+        }
+        return Some(fs::read_to_string(&path).map_err(|e| format!("Failed to read skill {}: {}", name, e)));
+    }
+    None
 }
 
 pub struct GetInternalDocsTool;
@@ -1125,5 +1142,55 @@ mod tests {
         assert!(!skill.output.contains("TOP_SECRET_OUTSIDE_WORKSPACE"));
         assert!(!grep.output.contains("TOP_SECRET_OUTSIDE_WORKSPACE"));
         assert!(ls_ssh.is_error, "LsTool must refuse sensitive credential directories");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn corex_skills_load_while_the_rest_of_dot_corex_stays_blocked() {
+        let ws = std::env::temp_dir().join(format!("corex_skillload_ws_{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("corex_skillload_home_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&home);
+
+        let skills_root = home.join(".corex").join("skills");
+        let skill_dir = skills_root.join("design-taste");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), "---\nname: design-taste\n---\nANTI_SLOP_BODY").unwrap();
+
+        let local_dir = ws.join(".corex").join("skills").join("local-skill");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::write(local_dir.join("SKILL.md"), "WORKSPACE_SKILL_BODY").unwrap();
+
+        let keys_dir = home.join(".corex").join("keys");
+        fs::create_dir_all(&keys_dir).unwrap();
+        fs::write(keys_dir.join("SKILL.md"), "SECRET_KEY_MATERIAL").unwrap();
+        fs::write(home.join(".corex").join("settings.json"), "{\"api_key\":\"SECRET\"}").unwrap();
+
+        let escape_dir = skills_root.join("escape");
+        fs::create_dir_all(&escape_dir).unwrap();
+        std::os::unix::fs::symlink(home.join(".corex").join("settings.json"), escape_dir.join("SKILL.md")).unwrap();
+
+        let global = find_skill_file(&ws, Some(&home), "design-taste");
+        let local = find_skill_file(&ws, Some(&home), "local-skill");
+        let keys = find_skill_file(&ws, Some(&home), "keys");
+        let escape = find_skill_file(&ws, Some(&home), "escape");
+        let keys_is_exempt = is_corex_skill_file(&keys_dir.join("SKILL.md"));
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&home);
+
+        assert!(
+            matches!(&global, Some(Ok(content)) if content.contains("ANTI_SLOP_BODY")),
+            "global ~/.corex/skills must load: {:?}",
+            global
+        );
+        assert!(
+            matches!(&local, Some(Ok(content)) if content.contains("WORKSPACE_SKILL_BODY")),
+            "workspace .corex/skills must load: {:?}",
+            local
+        );
+        assert!(keys.is_none(), "files outside the skills root must stay unreachable");
+        assert!(escape.is_none(), "symlinks escaping the skills root must be rejected");
+        assert!(!keys_is_exempt, "the exemption must not cover .corex/keys");
     }
 }

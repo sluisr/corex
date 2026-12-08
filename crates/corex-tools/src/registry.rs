@@ -99,18 +99,21 @@ impl ToolRegistry {
         registry.register_primary(Arc::new(crate::diagnostics::DiagnosticsTool));
         registry.register_primary(activate_skill);
         registry.register_alias("get_internal_docs", get_internal_docs);
-        registry.register_group(ActionGroupTool::new(
+        registry.register_alias(
             "tracker",
-            "Persistent task graph (.corex/tasks.json).",
-            vec![
-                (TRACKER_ACTIONS[0].0, tracker_create_task),
-                (TRACKER_ACTIONS[1].0, tracker_update_task),
-                (TRACKER_ACTIONS[2].0, tracker_get_task),
-                (TRACKER_ACTIONS[3].0, tracker_list_tasks),
-                (TRACKER_ACTIONS[4].0, tracker_add_dependency),
-                (TRACKER_ACTIONS[5].0, tracker_visualize),
-            ],
-        ));
+            Arc::new(ActionGroupTool::new(
+                "tracker",
+                "Persistent task graph (.corex/tasks.json).",
+                vec![
+                    (TRACKER_ACTIONS[0].0, tracker_create_task),
+                    (TRACKER_ACTIONS[1].0, tracker_update_task),
+                    (TRACKER_ACTIONS[2].0, tracker_get_task),
+                    (TRACKER_ACTIONS[3].0, tracker_list_tasks),
+                    (TRACKER_ACTIONS[4].0, tracker_add_dependency),
+                    (TRACKER_ACTIONS[5].0, tracker_visualize),
+                ],
+            )),
+        );
         registry.register_primary(update_topic);
         registry.register_primary(Arc::new(SubagentTool));
         registry.register_alias("delegate_subagent", delegate_subagent.clone());
@@ -441,13 +444,14 @@ mod tests {
     fn grouped_tools_replace_their_members_in_the_offered_list() {
         let reg = ToolRegistry::new();
         let offered: Vec<String> = reg.list_definitions().into_iter().map(|d| d.function.name).collect();
-        for name in ["read_file", "manage_task", "tracker", "subagent"] {
+        for name in ["read_file", "manage_task", "subagent"] {
             assert!(offered.contains(&name.to_string()), "{name} missing");
         }
+        assert!(!offered.contains(&"tracker".to_string()), "tracker must not bloat primary tool definitions");
+        assert!(reg.get("tracker").is_some(), "tracker alias remains callable");
         for name in [
             "read_image",
             "read_document",
-            "tracker_create_task",
             "kill_background_process",
             "list_background_processes",
             "delegate_subagent",
@@ -456,9 +460,6 @@ mod tests {
         ] {
             assert!(!offered.contains(&name.to_string()), "{name} still offered");
             assert!(reg.get(name).is_some(), "{name} no longer callable");
-        }
-        for (_, member) in crate::grouped::TRACKER_ACTIONS {
-            assert_eq!(reg.get(member).unwrap().name(), member);
         }
     }
 

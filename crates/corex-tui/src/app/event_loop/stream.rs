@@ -259,7 +259,7 @@ fn on_completed(app: &mut App, finish_reason: Option<&str>, event_tx: &EventTx) 
         app.latency.record_turn_completed(t.elapsed().as_millis() as u64);
     }
     let truncated = corex_core::is_truncated_finish(finish_reason);
-    let assistant_text = (!app.streaming_text.is_empty()).then(|| app.streaming_text.clone());
+    let assistant_text = (!app.streaming_text.trim().is_empty()).then(|| app.streaming_text.clone());
     let reasoning = (!app.thinking_state.content.is_empty()).then(|| app.thinking_state.content.clone());
 
     if let (Some(txt), Some(cot)) = (&assistant_text, &reasoning) {

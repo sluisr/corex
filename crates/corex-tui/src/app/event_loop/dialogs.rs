@@ -210,6 +210,8 @@ pub(super) fn settings_key(app: &mut App, key: KeyEvent) -> Flow {
             apply(&mut cfg, setting, forward);
             let shown = value(&cfg, setting);
             app.wheel_acceleration = cfg.wheel_acceleration;
+            crate::app::render::set_edit_diff(cfg.edit_diff, cfg.edit_diff_lines);
+            app.cached_logs_expanded = !app.logs_expanded; // redraw the cached messages
             app.llm_client.update_config(cfg.clone());
             let ws = app.workspace_dir.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -550,28 +552,47 @@ fn allow_for_session(app: &mut App) {
 }
 
 /// [p]: saves the rules of the call on screen to `allowed_commands` in settings.json.
+/// Multi-line or overly long one-off shell scripts are allowed for this session instead of
+/// polluting `settings.json`.
 fn allow_always(app: &mut App) {
     let mut cfg = app.llm_client.get_config();
     let mut added_rules = Vec::new();
+    let mut session_only_rules = Vec::new();
     if let Some(call) = app.pending_confirmation.as_ref().and_then(|pb| pb.calls.first()) {
         for rule in extract_tool_allow_rules(call) {
-            if !rule.is_empty() && !cfg.allowed_commands.contains(&rule) {
+            if rule.is_empty() {
+                continue;
+            }
+            if rule.contains('\n') || rule.len() > 160 {
+                if !app.session_allowed_commands.contains(&rule) {
+                    app.session_allowed_commands.push(rule.clone());
+                    session_only_rules.push(rule);
+                }
+            } else if !cfg.allowed_commands.contains(&rule) {
                 cfg.allowed_commands.push(rule.clone());
                 added_rules.push(rule);
             }
         }
     }
 
-    if let Err(e) = cfg.save_with_workspace(Some(&app.workspace_dir)) {
-        app.session.add_message(Message::system(format!(
-            "Warning: Could not save allowed_commands to config: {}",
-            e
-        )));
-    } else if !added_rules.is_empty() {
-        app.session.add_message(Message::system(format!(
-            "Added to ~/.corex/settings.json allowed_commands: {}",
-            describe_rules(&added_rules)
-        )));
+    if !added_rules.is_empty() {
+        if let Err(e) = cfg.save_with_workspace(Some(&app.workspace_dir)) {
+            app.session.add_message(Message::system(format!(
+                "Warning: Could not save allowed_commands to config: {}",
+                e
+            )));
+        } else {
+            app.session.add_message(Message::system(format!(
+                "Added to ~/.corex/settings.json allowed_commands: {}",
+                describe_rules(&added_rules)
+            )));
+        }
+    }
+    if !session_only_rules.is_empty() {
+        app.session.add_message(Message::system(
+            "Allowed this multi-line/long command for the current session only (not saved to settings.json)."
+                .to_string(),
+        ));
     }
     app.llm_client.update_config(cfg);
 }

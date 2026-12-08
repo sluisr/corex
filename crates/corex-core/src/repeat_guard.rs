@@ -11,13 +11,8 @@ const THRESHOLDS: [usize; 3] = [3, 5, 8];
 const ARGS_PREVIEW_CHARS: usize = 300;
 /// Tools that legitimately repeat the same call while they wait for something to change.
 const EXEMPT_TOOLS: &[&str] = &[
-    "write_todos",
-    "read_background_output",
-    "list_background_processes",
     "manage_subagents",
     "subagents",
-    "manage_task",
-    "tasks",
     "update_topic",
 ];
 
@@ -123,7 +118,7 @@ mod tests {
         // Exempt tools never count.
         reset_repeat_guard();
         for _ in 0..10 {
-            assert!(observe_tool_call("write_todos", "{}").is_none());
+            assert!(observe_tool_call("manage_subagents", "{}").is_none());
         }
     }
 }

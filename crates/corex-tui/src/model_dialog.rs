@@ -102,8 +102,6 @@ pub struct ModelDialogState {
     pub generic_reasoning: String,
     pub temperature_enabled: bool,
 
-    pub local_prompt_lite: bool,
-
     /// Drawn as one column (phone, narrow terminal): the keys then walk it as a single list.
     /// Set by the renderer, which is the one that knows the width.
     pub compact: std::cell::Cell<bool>,
@@ -198,7 +196,6 @@ impl ModelDialogState {
             generic_reasoning: String::new(),
             temperature_enabled: false,
 
-            local_prompt_lite: false,
             compact: std::cell::Cell::new(false),
         }
     }
@@ -206,7 +203,6 @@ impl ModelDialogState {
     pub fn open(&mut self, cfg: &Config) {
         self.is_open = true;
         self.pane = Pane::Models;
-        self.local_prompt_lite = cfg.local_prompt_lite;
 
         self.providers = cfg.all_providers();
         self.ready = Vec::with_capacity(self.providers.len());

@@ -270,8 +270,13 @@ fn send_pending_now(app: &mut App, event_tx: &EventTx) {
 async fn submit(app: &mut App, cmd_to_run: String, send_now: bool, event_tx: &EventTx) -> Flow {
     let mut user_prompt_clean = strip_prompt_prefixes(cmd_to_run);
 
-    // Record sanitized command to input history (NEVER leak a password or key to history on disk)
-    let entry = history_entry(&user_prompt_clean);
+    // Record sanitized command to input history with pasted text expanded so Up-arrow
+    // recall keeps the pasted content (NEVER leak a password or key to history on disk).
+    let mut history_prompt = user_prompt_clean.clone();
+    if !history_prompt.starts_with('/') {
+        expand_paste_tags(app, &mut history_prompt);
+    }
+    let entry = history_entry(&history_prompt);
     if app.input_history.last() != Some(&entry) && !entry.is_empty() {
         app.input_history.push(entry.clone());
         corex_core::HistoryStore::append(&entry);

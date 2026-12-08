@@ -36,10 +36,9 @@ pub struct PathGuard {
 fn locks_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        if let Some(dir) = directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".corex").join("locks")) {
-            if crate::secure_fs::ensure_private_dir(&dir).is_ok() {
-                return dir;
-            }
+        let dir = crate::config::corex_runtime_dir().join("locks");
+        if crate::secure_fs::ensure_private_dir(&dir).is_ok() {
+            return dir;
         }
         #[cfg(unix)]
         {

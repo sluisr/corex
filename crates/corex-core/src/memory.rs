@@ -111,7 +111,7 @@ impl Memory {
     /// private project file, whose folder name is the whole workspace path, is abbreviated.
     pub fn display_path(&self, path: &Path) -> String {
         if self.private_project_file().as_deref() == Some(path) {
-            return "~/.corex/projects/…/MEMORY.md (private to this project)".to_string();
+            return "~/.corex/state/projects/…/MEMORY.md (private to this project)".to_string();
         }
         let home = BaseDirs::new().map(|d| d.home_dir().to_path_buf());
         let bases = [(Some(self.workspace_dir.clone()), "."), (home, "~")];
@@ -125,11 +125,10 @@ impl Memory {
     }
 
     /// Notes about this project that stay out of the repository, like deepseek-cli's project
-    /// memory: `~/.corex/projects/<workspace path>/MEMORY.md`.
+    /// memory: `~/.corex/state/projects/<workspace path>/MEMORY.md`.
     pub fn private_project_file(&self) -> Option<PathBuf> {
         let key = crate::config::project_key(&self.workspace_dir);
-        let dirs = BaseDirs::new()?;
-        Some(dirs.home_dir().join(".corex").join("projects").join(key).join("MEMORY.md"))
+        Some(crate::config::corex_state_dir().join("projects").join(key).join("MEMORY.md"))
     }
 
     /// Where notes are saved: `~/.corex/COREX.md` for global ones, so `SYSTEM.md` stays
@@ -215,13 +214,13 @@ mod tests {
     fn notes_go_to_corex_md_or_the_private_project_file() {
         let Some(dirs) = BaseDirs::new() else { return };
         let memory = Memory::new("/tmp/corex-test-workspace");
-        let projects = dirs.home_dir().join(".corex").join("projects");
+        let projects = crate::config::corex_state_dir().join("projects");
 
         assert_eq!(memory.add_target(MemoryScope::Global), Some(dirs.home_dir().join(".corex").join("COREX.md")));
         let private = memory.add_target(MemoryScope::Project).unwrap();
         assert_eq!(private, projects.join("-tmp-corex-test-workspace").join("MEMORY.md"));
         assert_eq!(memory.candidates().last().map(|(_, p)| p), Some(&private));
-        assert_eq!(memory.display_path(&private), "~/.corex/projects/…/MEMORY.md (private to this project)");
+        assert_eq!(memory.display_path(&private), "~/.corex/state/projects/…/MEMORY.md (private to this project)");
     }
 
     #[test]

@@ -1874,7 +1874,7 @@ use corex_core::types::ToolCall;
     #[tokio::test]
     async fn test_ctrl_z_brings_back_a_deleted_paste_with_its_content() {
         let mut app = idle_app().await;
-        app.handle_paste(format!("mira {}", "x".repeat(200)));
+        app.handle_paste(format!("mira {}", "x".repeat(600)));
         let tagged = app.input_buffer.clone();
         assert!(tagged.contains("[Pasted text #"), "a long paste becomes a tag: {tagged}");
         let before = (app.input_buffer.clone(), app.cursor_idx);
@@ -2486,4 +2486,51 @@ mod smooth_scroll {
             app.active_tool_definitions().iter().any(|d| d.function.name == "fleet"),
             "fleet tool must be exposed when Fleet console is open"
         );
+    }
+
+    #[tokio::test]
+    async fn short_single_line_paste_stays_inline_and_whitespace_cancel_adds_no_interrupted_msg() {
+        let mut app = idle_app().await;
+        let short = "x".repeat(180);
+        app.handle_paste(short.clone());
+        assert_eq!(app.input_buffer, short);
+        assert!(app.pastes.is_empty(), "short single-line paste must not create a +0 lines chip");
+
+        app.streaming_text = "\n\n   \n".to_string();
+        app.cancel_generation("Generation cancelled by user (Esc).");
+        let last = app.session.messages.last().unwrap();
+        assert_eq!(last.role, "system");
+        assert!(!last.text_content().unwrap_or("").contains("*(interrupted)*"));
+    }
+
+    #[tokio::test]
+    async fn selection_copies_identically_top_to_bottom_and_bottom_to_top_in_tmux() {
+        let mut app = idle_app().await;
+        app.last_chat_rect = Some(Rect::new(0, 0, 80, 10));
+        app.selection_lines.tail = vec![
+            "first line of output".to_string(),
+            "second line of output".to_string(),
+            "third line of output".to_string(),
+        ];
+        app.app_start_time = Instant::now() - Duration::from_secs(5);
+        app.inside_tmux = true;
+
+        // Top-to-bottom
+        crate::clipboard::TEST_CLIPBOARD.with(|c| *c.borrow_mut() = None);
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 0, row: 0, modifiers: KeyModifiers::NONE });
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Drag(MouseButton::Left), column: 6, row: 2, modifiers: KeyModifiers::NONE });
+        app.mouse_down_time = Some(Instant::now() - Duration::from_millis(600));
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: 6, row: 2, modifiers: KeyModifiers::NONE });
+        let top_to_bottom = crate::clipboard::TEST_CLIPBOARD.with(|c| c.borrow().clone());
+
+        // Bottom-to-top
+        crate::clipboard::TEST_CLIPBOARD.with(|c| *c.borrow_mut() = None);
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 6, row: 2, modifiers: KeyModifiers::NONE });
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Drag(MouseButton::Left), column: 0, row: 0, modifiers: KeyModifiers::NONE });
+        app.mouse_down_time = Some(Instant::now() - Duration::from_millis(600));
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: 0, row: 0, modifiers: KeyModifiers::NONE });
+        let bottom_to_top = crate::clipboard::TEST_CLIPBOARD.with(|c| c.borrow().clone());
+
+        assert_eq!(top_to_bottom.as_deref(), Some("first line of output\nsecond line of output\nthird l"));
+        assert_eq!(top_to_bottom, bottom_to_top);
     }

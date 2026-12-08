@@ -10,12 +10,71 @@ fn default_flash_reasoning() -> String { "high".to_string() }
 /// Per-user state directory. `COREX_HOME` lets a session or installation keep its settings
 /// and sessions isolated from the default `~/.corex` directory.
 pub fn corex_home() -> PathBuf {
-    if let Some(dir) = std::env::var_os("COREX_HOME").filter(|dir| !dir.is_empty()) {
-        return PathBuf::from(dir);
+    let home = if let Some(dir) = std::env::var_os("COREX_HOME").filter(|dir| !dir.is_empty()) {
+        PathBuf::from(dir)
+    } else {
+        BaseDirs::new()
+            .map(|dirs| dirs.home_dir().join(".corex"))
+            .unwrap_or_else(|| PathBuf::from(".corex"))
+    };
+    if !cfg!(test) {
+        migrate_legacy_layout(&home);
     }
-    BaseDirs::new()
-        .map(|dirs| dirs.home_dir().join(".corex"))
-        .unwrap_or_else(|| PathBuf::from(".corex"))
+    home
+}
+
+pub fn corex_state_dir() -> PathBuf {
+    corex_home().join("state")
+}
+
+pub fn corex_cache_dir() -> PathBuf {
+    corex_home().join("cache")
+}
+
+pub fn corex_runtime_dir() -> PathBuf {
+    corex_home().join("runtime")
+}
+
+fn migrate_entry(src: &Path, dst: &Path) {
+    if !src.exists() || dst.exists() {
+        return;
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = crate::secure_fs::ensure_private_dir(parent);
+    }
+    let _ = fs::rename(src, dst);
+}
+
+/// One-time migration from flat `~/.corex/*` into `state/`, `cache/`, and `runtime/`.
+fn migrate_legacy_layout(home: &Path) {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        if !home.exists() {
+            return;
+        }
+        let state = home.join("state");
+        let cache = home.join("cache");
+        let runtime = home.join("runtime");
+
+        for name in ["sessions", "fleet_sessions", "projects", "goals", "history", "credentials.json"] {
+            migrate_entry(&home.join(name), &state.join(name));
+        }
+        for name in [
+            "antigravity_token.json",
+            "antigravity_gate.json",
+            "antigravity_pending_login",
+            "antigravity_session_disabled",
+            "antigravity_refresh",
+        ] {
+            migrate_entry(&home.join(name), &state.join("antigravity").join(name));
+        }
+        for name in ["reasoning_cache.json", "antigravity_catalog.json"] {
+            migrate_entry(&home.join(name), &cache.join(name));
+        }
+        for name in ["locks", "askpass.sh", ".askpass_cred"] {
+            migrate_entry(&home.join(name), &runtime.join(name));
+        }
+    });
 }
 
 /// Whether `COREX_HOME` keeps this process's state isolated from the shared `~/.corex` directory.
@@ -52,7 +111,7 @@ pub struct ProjectState {
 
 impl ProjectState {
     pub fn path(workspace: &Path) -> PathBuf {
-        corex_home().join("projects").join(project_key(workspace)).join("state.json")
+        corex_state_dir().join("projects").join(project_key(workspace)).join("state.json")
     }
 
     pub fn capture(cfg: &Config) -> Self {
@@ -216,7 +275,6 @@ struct LocalOverrides {
     compact_threshold_tokens: Option<usize>,
     history_token_limit: Option<usize>,
     context_window_tokens: Option<usize>,
-    local_prompt_lite: Option<bool>,
     yolo_mode: Option<serde_json::Value>,
     local_llm_enabled: Option<bool>,
 }
@@ -231,6 +289,8 @@ const SETTINGS_ORDER: &[&str] = &[
     "reasoning_effort",
     "yolo_mode",
     "auto_compact",
+    "edit_diff",
+    "edit_diff_lines",
     "compact_threshold_tokens",
     "history_token_limit",
     "context_window_tokens",
@@ -241,7 +301,6 @@ const SETTINGS_ORDER: &[&str] = &[
     "local_llm_enabled",
     "local_llm_url",
     "local_llm_model",
-    "local_prompt_lite",
     "providers",
     "mcp_servers",
     "hooks",
@@ -487,6 +546,12 @@ pub struct Config {
     /// Newest images sent with each request; `0` sends all of them.
     #[serde(default = "default_recent_images")]
     pub recent_images: usize,
+    /// Draw the change behind each file edit in the conversation (default: true).
+    #[serde(default = "default_auto_compact")]
+    pub edit_diff: bool,
+    /// Rows of an edit's diff shown before Ctrl+O; `0` shows all of it.
+    #[serde(default = "default_edit_diff_lines")]
+    pub edit_diff_lines: usize,
     #[serde(default)]
     pub wheel_acceleration: WheelAcceleration,
     /// Terminal (OSC 9 + BEL) and desktop notifications on approvals or long turns (default: true).
@@ -508,10 +573,6 @@ pub struct Config {
     /// Most context sent per request, whatever the model allows; compaction runs at 80% of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_limit_tokens: Option<usize>,
-    /// Use a reduced system prompt for small local models (Gemma 2B, Llama 3B, etc.).
-    /// Lite mode strips complex tool enforcement instructions that confuse SLMs.
-    #[serde(default)]
-    pub local_prompt_lite: bool,
     /// Extra shell commands (binary names or `cmd subcommand` prefixes) that
     /// are treated as safe without requiring user confirmation.
     #[serde(default)]
@@ -543,6 +604,10 @@ fn default_auto_compact() -> bool {
 
 fn default_notifications() -> bool {
     true
+}
+
+fn default_edit_diff_lines() -> usize {
+    15
 }
 
 fn default_recent_images() -> usize {
@@ -694,13 +759,14 @@ impl Default for Config {
             deepseek_web_tools: false,
             temperature_enabled: false,
             recent_images: default_recent_images(),
+            edit_diff: true,
+            edit_diff_lines: default_edit_diff_lines(),
             wheel_acceleration: WheelAcceleration::default(),
             notifications: default_notifications(),
             compact_threshold_tokens: None,
             history_token_limit: None,
             context_window_tokens: None,
             context_limit_tokens: None,
-            local_prompt_lite: false,
             allowed_commands: Vec::new(),
             providers: Vec::new(),
             active_provider: None,
@@ -721,13 +787,14 @@ pub const AGENT_SETTABLE: &[&str] = &[
     "deepseek_web_tools",
     "temperature_enabled",
     "recent_images",
+    "edit_diff",
+    "edit_diff_lines",
     "wheel_acceleration",
     "notifications",
     "compact_threshold_tokens",
     "history_token_limit",
     "context_window_tokens",
     "context_limit_tokens",
-    "local_prompt_lite",
     "local_llm_enabled",
     "local_llm_url",
     "local_llm_model",
@@ -796,13 +863,14 @@ impl Config {
             "deepseek_web_tools" => self.deepseek_web_tools = new.deepseek_web_tools,
             "temperature_enabled" => self.temperature_enabled = new.temperature_enabled,
             "recent_images" => self.recent_images = new.recent_images,
+            "edit_diff" => self.edit_diff = new.edit_diff,
+            "edit_diff_lines" => self.edit_diff_lines = new.edit_diff_lines,
             "wheel_acceleration" => self.wheel_acceleration = new.wheel_acceleration,
             "notifications" => self.notifications = new.notifications,
             "compact_threshold_tokens" => self.compact_threshold_tokens = new.compact_threshold_tokens,
             "history_token_limit" => self.history_token_limit = new.history_token_limit,
             "context_window_tokens" => self.context_window_tokens = new.context_window_tokens,
             "context_limit_tokens" => self.context_limit_tokens = new.context_limit_tokens,
-            "local_prompt_lite" => self.local_prompt_lite = new.local_prompt_lite,
             "local_llm_enabled" => self.local_llm_enabled = new.local_llm_enabled,
             "local_llm_url" => self.local_llm_url = new.local_llm_url,
             "local_llm_model" => self.local_llm_model = new.local_llm_model,
@@ -1264,7 +1332,7 @@ impl Config {
     }
 
     fn credentials_path() -> Option<PathBuf> {
-        Some(corex_home().join("credentials.json"))
+        Some(corex_state_dir().join("credentials.json"))
     }
 
     /// The system keyring entry holding the keys (Secret Service, Keychain or Credential
@@ -1516,9 +1584,6 @@ impl Config {
                         }
                         if let Some(t) = o.context_window_tokens.filter(roomy) {
                             config.context_window_tokens = Some(t);
-                        }
-                        if let Some(l) = o.local_prompt_lite {
-                            config.local_prompt_lite = l;
                         }
                         if o.yolo_mode.is_some() || o.local_llm_enabled.is_some() {
                             tracing::warn!(
@@ -1781,7 +1846,32 @@ impl Config {
             }
         }
         let content = Self::settings_document(&to_save)?;
-        Self::save_to_destinations(&content, "settings.json", workspace)
+        let res = Self::save_to_destinations(&content, "settings.json", workspace);
+        if res.is_ok() {
+            Self::prune_stale_settings_backups();
+        }
+        res
+    }
+
+    fn prune_stale_settings_backups() {
+        let Some(dir) = Self::resolve_settings_path(None, "settings.json")
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(&dir) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let is_stale_backup = name.starts_with("settings.json.")
+                && (name.contains(".bak")
+                    || name.contains(".pre-")
+                    || name.contains(".before-")
+                    || name == "settings.json.invalid");
+            if is_stale_backup {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     pub fn save_agent_setting(&self, key: &str, workspace: Option<&Path>) -> anyhow::Result<()> {

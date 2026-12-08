@@ -88,4 +88,3 @@ curl http://127.0.0.1:8080/v1/models
 |`Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf` | ~4GB | Code understanding, refactoring |
 |`Mistral-7B-Instruct-v0.3-Q4_K_M.gguf` | ~4GB | General purpose |
 
-> For small models (Gemma 2B, Llama 3B), set `"local_prompt_lite": true` in `settings.json` to use a reduced system prompt that strips complex tool enforcement instructions.

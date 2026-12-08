@@ -639,7 +639,92 @@ impl Browser {
                 Some(&child.session),
             );
         }
+        self.append_code_editors(&mut nodes).await;
         Ok(json!({ "nodes": nodes }))
+    }
+
+    async fn append_code_editors(&self, nodes: &mut Vec<Value>) {
+        let Some(root_id) = nodes.first().and_then(|n| n["nodeId"].as_str()).map(str::to_string) else {
+            return;
+        };
+        let count_expr = "(() => [...document.querySelectorAll('.CodeMirror, .ace_editor, .monaco-editor')]\
+            .filter(el => el.offsetParent !== null || el.getClientRects().length > 0).length)()";
+        let Ok(count_val) = self
+            .send("Runtime.evaluate", json!({ "expression": count_expr, "returnByValue": true }))
+            .await
+        else {
+            return;
+        };
+        let count = count_val["result"]["value"].as_u64().unwrap_or(0).min(8);
+        if count == 0 {
+            return;
+        }
+        let mut added_ids = Vec::new();
+        for idx in 0..count {
+            let expr = format!(
+                "(() => {{ \
+                    const list = [...document.querySelectorAll('.CodeMirror, .ace_editor, .monaco-editor')]\
+                        .filter(el => el.offsetParent !== null || el.getClientRects().length > 0); \
+                    return list[{idx}] || null; \
+                }})()"
+            );
+            let Ok(eval) = self
+                .send("Runtime.evaluate", json!({ "expression": expr }))
+                .await
+            else {
+                continue;
+            };
+            let Some(object_id) = eval["result"]["objectId"].as_str() else {
+                continue;
+            };
+            let Ok(desc) = self
+                .send("DOM.describeNode", json!({ "objectId": object_id }))
+                .await
+            else {
+                continue;
+            };
+            let Some(backend_id) = desc["node"]["backendNodeId"].as_i64() else {
+                continue;
+            };
+            let preview_val = self
+                .send(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": object_id,
+                        "functionDeclaration": "function() { \
+                            if (this.CodeMirror) return this.CodeMirror.getValue().slice(0, 80); \
+                            if (window.ace && this.classList.contains('ace_editor')) { try { return window.ace.edit(this).getValue().slice(0, 80); } catch(_) {} } \
+                            return (this.innerText || '').slice(0, 80); \
+                        }",
+                        "returnByValue": true
+                    }),
+                )
+                .await
+                .ok();
+            let preview = preview_val
+                .as_ref()
+                .and_then(|v| v["result"]["value"].as_str())
+                .unwrap_or("");
+            let node_id = format!("corex-editor-{idx}");
+            added_ids.push(json!(node_id));
+            nodes.push(json!({
+                "nodeId": node_id,
+                "role": { "value": "textbox" },
+                "name": { "value": format!("Code Editor {}", idx + 1) },
+                "value": { "value": preview },
+                "backendDOMNodeId": backend_id,
+                "childIds": []
+            }));
+        }
+        if !added_ids.is_empty() {
+            if let Some(root) = nodes.iter_mut().find(|n| n["nodeId"].as_str() == Some(&root_id)) {
+                if let Some(children) = root["childIds"].as_array_mut() {
+                    children.extend(added_ids);
+                } else {
+                    root["childIds"] = Value::Array(added_ids);
+                }
+            }
+        }
     }
 
     pub async fn snapshot(&mut self) -> Result<String> {
@@ -690,13 +775,22 @@ impl Browser {
                 )
                 .await;
         }
-        let _ = self
-            .send_in(
+        let centered = self
+            .run_on_node(
                 node,
-                "DOM.scrollIntoViewIfNeeded",
-                json!({ "backendNodeId": node.backend }),
+                "function() { this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }",
             )
-            .await;
+            .await
+            .is_ok();
+        if !centered {
+            let _ = self
+                .send_in(
+                    node,
+                    "DOM.scrollIntoViewIfNeeded",
+                    json!({ "backendNodeId": node.backend }),
+                )
+                .await;
+        }
     }
 
     async fn run_on_node(&self, node: &NodeRef, function: &str) -> Result<()> {
@@ -932,12 +1026,89 @@ impl Browser {
                 return Err(anyhow!("'{path}' is not a file on this machine"));
             }
         }
-        self.send_in(
-            &node,
-            "DOM.setFileInputFiles",
-            json!({ "backendNodeId": node.backend, "files": paths }),
-        )
-        .await?;
+        if self
+            .send_in(
+                &node,
+                "DOM.setFileInputFiles",
+                json!({ "backendNodeId": node.backend, "files": paths }),
+            )
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+
+        let mut payload = Vec::with_capacity(paths.len());
+        for path in paths {
+            let bytes = std::fs::read(path)?;
+            let name = std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let mime = match std::path::Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("json") => "application/json",
+                Some("zip") => "application/zip",
+                Some("png") => "image/png",
+                Some("jpg") | Some("jpeg") => "image/jpeg",
+                Some("pdf") => "application/pdf",
+                Some("txt") | Some("php") | Some("js") | Some("css") | Some("html") => "text/plain",
+                _ => "application/octet-stream",
+            };
+            payload.push(json!({
+                "name": name,
+                "mime": mime,
+                "b64": encode_base64(&bytes),
+            }));
+        }
+        let resolved = self
+            .send_in(
+                &node,
+                "DOM.resolveNode",
+                json!({ "backendNodeId": node.backend }),
+            )
+            .await?;
+        let object_id = resolved["object"]["objectId"]
+            .as_str()
+            .ok_or_else(|| anyhow!("could not resolve file input node"))?;
+        let out = self
+            .send_in(
+                &node,
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object_id,
+                    "functionDeclaration": "function(files) { \
+                        const input = (this.tagName === 'INPUT' && this.type === 'file') \
+                            ? this \
+                            : (this.querySelector('input[type=\"file\"]') || this.closest('label,div,td,form,p')?.querySelector('input[type=\"file\"]')); \
+                        if (!input) return 'no-input'; \
+                        const dt = new DataTransfer(); \
+                        for (const f of files) { \
+                            const bin = atob(f.b64); \
+                            const arr = new Uint8Array(bin.length); \
+                            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i); \
+                            dt.items.add(new File([arr], f.name, { type: f.mime })); \
+                        } \
+                        input.files = dt.files; \
+                        input.dispatchEvent(new Event('input', { bubbles: true })); \
+                        input.dispatchEvent(new Event('change', { bubbles: true })); \
+                        return 'ok'; \
+                    }",
+                    "arguments": [{ "value": payload }],
+                    "returnByValue": true
+                }),
+            )
+            .await?;
+        if out["result"]["value"].as_str() != Some("ok") {
+            return Err(anyhow!(
+                "upload fallback could not find a <input type=\"file\"> for {reference}"
+            ));
+        }
         Ok(())
     }
 
@@ -993,6 +1164,59 @@ impl Browser {
         let node = self.node(reference)?;
         self.scroll_into_view(&node).await;
         self.point_at(&node).await;
+        if let Ok(resolved) = self
+            .send_in(
+                &node,
+                "DOM.resolveNode",
+                json!({ "backendNodeId": node.backend }),
+            )
+            .await
+        {
+            if let Some(object_id) = resolved["object"]["objectId"].as_str() {
+                if let Ok(res) = self
+                    .send_in(
+                        &node,
+                        "Runtime.callFunctionOn",
+                        json!({
+                            "objectId": object_id,
+                            "functionDeclaration": "function(text, clear) { \
+                                const cm = this.CodeMirror || this.closest?.('.CodeMirror')?.CodeMirror; \
+                                if (cm) { \
+                                    cm.focus(); \
+                                    if (clear) cm.setValue(text); \
+                                    else cm.replaceSelection(text); \
+                                    cm.save(); \
+                                    const ta = cm.getTextArea?.(); \
+                                    if (ta) ta.dispatchEvent(new Event('change', { bubbles: true })); \
+                                    return 'handled'; \
+                                } \
+                                const aceEl = this.classList?.contains('ace_editor') ? this : this.closest?.('.ace_editor'); \
+                                if (aceEl && window.ace) { \
+                                    try { \
+                                        const ed = window.ace.edit(aceEl); \
+                                        ed.focus(); \
+                                        if (clear) ed.setValue(text, 1); \
+                                        else ed.insert(text); \
+                                        return 'handled'; \
+                                    } catch(_) {} \
+                                } \
+                                return 'normal'; \
+                            }",
+                            "arguments": [{ "value": text }, { "value": clear }],
+                            "returnByValue": true
+                        }),
+                    )
+                    .await
+                {
+                    if res["result"]["value"].as_str() == Some("handled") {
+                        if submit {
+                            self.press_key("Enter").await?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
         self.send_in(&node, "DOM.focus", json!({ "backendNodeId": node.backend }))
             .await?;
         if clear {
@@ -1361,6 +1585,22 @@ fn parse_key(spec: &str) -> Option<Key> {
 
 pub const SUPPORTED_KEYS: &str = "Enter, Tab, Escape, Backspace, Delete, Space, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, \
      PageUp, PageDown, Home, End, F1-F12, single characters, and combinations such as Control+A, Shift+Tab or Meta+S";
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
 
 #[cfg(test)]
 mod tests {

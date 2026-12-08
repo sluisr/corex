@@ -205,6 +205,7 @@ impl App {
         };
         corex_fleet::register_fleet_tools(&mut app.tool_registry);
         crate::app::render::set_user_label(cfg.user_name.as_deref());
+        crate::app::render::set_edit_diff(cfg.edit_diff, cfg.edit_diff_lines);
         if let Some(raw) = cfg.user_color.as_deref() {
             match crate::theme::parse_hex_color(raw) {
                 Some(color) => app.theme.user_text = color,
@@ -938,7 +939,7 @@ impl App {
         self.thinking_state.is_streaming = false;
         self.clear_status();
 
-        let partial_text = if self.streaming_text.is_empty() {
+        let partial_text = if self.streaming_text.trim().is_empty() {
             None
         } else {
             Some(format!("{} *(interrupted)*", self.streaming_text.trim_end()))
@@ -1585,7 +1586,7 @@ impl App {
             // Some terminals end pasted lines with a bare CR.
             let pasted = pasted.replace("\r\n", "\n").replace('\r', "\n");
             let line_count = pasted.lines().count();
-            if line_count > 1 || pasted.len() > 120 {
+            if line_count >= 3 || pasted.len() >= 500 {
                 let id = self.next_paste_id;
                 self.next_paste_id += 1;
                 let extra_lines = line_count.saturating_sub(1);
@@ -1667,7 +1668,6 @@ impl App {
             None
         };
 
-        let is_local_lite = (llm_cfg.local_llm_enabled || llm_cfg.model.starts_with("local")) && llm_cfg.local_prompt_lite;
         let response_prefix = self.response_prefix.clone();
 
         let mut conversation_messages = Vec::with_capacity(self.session.messages.len());
@@ -1726,8 +1726,6 @@ impl App {
                         .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
                         .collect();
                     prompt_builder.build_fleet(active_ref, &avail_refs)
-                } else if is_local_lite {
-                    prompt_builder.build_lite()
                 } else {
                     prompt_builder.build()
                 };

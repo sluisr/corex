@@ -2,7 +2,6 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use directories::BaseDirs;
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
@@ -23,9 +22,7 @@ pub struct ReasoningCache {
 
 impl ReasoningCache {
     pub fn new() -> Self {
-        let base_dir = BaseDirs::new()
-            .map(|dirs| dirs.home_dir().join(".corex"))
-            .unwrap_or_else(|| PathBuf::from(".corex"));
+        let base_dir = crate::config::corex_cache_dir();
 
         let _ = crate::secure_fs::ensure_private_dir(&base_dir);
         let cache_file = base_dir.join("reasoning_cache.json");

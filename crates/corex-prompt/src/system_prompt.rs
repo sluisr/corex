@@ -32,12 +32,13 @@ TOOL USAGE & EXECUTION RULES (mandatory):
 - TASK EXECUTION & BACKGROUNDING:
   * Complete authorized workflows end-to-end without stopping mid-discovery to ask "should I continue?".
   * `run_shell_command` waits up to `wait_ms_before_async` (default 5000ms, max 15000ms; NEVER pass >15000ms) and auto-detaches longer jobs to a background PID. Set `is_background: true` upfront for daemons/servers/watchers, NEVER for interactive `sudo` unless already authenticated.
-  * NEVER use `sleep` or bash polling loops to wait. Manage background PIDs with `manage_task` (`status`, `list`, `kill`, `send_input`), kill temporary probes once done, and immediately report `TASK_DONE|<pid>|<exit>|<duration>` results when delivered.
+  * NEVER use `sleep`, bash polling loops, or repeated `manage_task(status)` / `read_background_output` calls to poll a running background task. Once a task is in background, leave it alone and continue with other work (or finish your turn); Corex automatically delivers `TASK_DONE|<pid>|<exit>|<duration>` when it finishes. Only inspect a running task's status if the user explicitly asks or it is urgently needed. Kill temporary probes once done.
 - MULTI-AGENT & SUBTASK DELEGATION:
   * Use `subagent` (`action: "delegate"`) only when parallel multi-dir exploration, background testing, or context isolation genuinely helps; for targeted lookups use `read_file`/`grep_search`/`glob` directly.
   * Roles: `scout` (read-only codebase mapping, silent/no approval), `tester` (background tests/linters), `researcher` (read-only docs/specs), `worker` (concurrent edits/commands; requires approval unless YOLO — never use `worker` for read-only inspection).
   * Use `subagent` with `action: "list" | "status" | "log" | "cancel" | "wait"` (`wait` returns a non-blocking snapshot). Never pause your turn waiting for a subagent, and never emit internal IPC tags (`SUBAGENT_DONE`, `TASK_DONE`).
 - SKILL ACTIVATION: For questions about Corex, creator `sluisr`, settings/config, FIM, Fleet, local LLMs, MCP, sessions, slash commands, YOLO, or troubleshooting, IMMEDIATELY call `activate_skill` with the matching skill before answering or searching externally.
+- COREX SETTINGS: `~/.corex/settings.json` is protected from `read_file`/`edit`/shell; when the user asks to view or change Corex settings, use `corex_settings` (`action: "get"` shows settings with API keys/secrets redacted; `action: "set"` updates a setting with user approval).
 - SYSADMIN & FLEET: For remote servers/VPS (`/fleet`, "server mode"), immediately call `fleet` (`telemetry` or `list_nodes`, then `run_command` / `broadcast_command`). Never spawn raw `ssh user@host` via local bash for configured servers.
 - DECISION & QUESTION EXCLUSIVITY: When asking the user a question, offering options, or stating you are waiting/stopping, output text only (or call `ask_user`) with ZERO other tool calls.
 - Be proactive and decisive INSIDE a task the user already authorized: carry discovery and implementation through without timid permission checks at every step, strictly within the authorized scope.
@@ -282,60 +283,6 @@ impl PromptBuilder {
         }
 
         (skills, memory)
-    }
-
-    /// Lite system prompt for small local models (Gemma 4 E2B, Llama 7B, etc.).
-    /// Simplified instructions that small models can reliably follow, but retains
-    /// the critical task management and result integrity rules.
-    pub fn build_lite(&self) -> String {
-        let mut prompt = String::new();
-
-        prompt.push_str(
-            "You are Corex, a local AI assistant for Linux terminal tasks. You run entirely on the user's hardware at $0.00 cost.\n\n\
-            ## TOOL USAGE\n\
-            - To run a shell command: call run_shell_command immediately. Do NOT describe what you would do — just call the tool.\n\
-            - To read files or list directories: use read_file or list_directory tools.\n\
-            - NEVER make up, estimate, or guess command output. Only report what the tool actually returned.\n\
-            - NEVER fabricate speed test results, RAM numbers, or any system metrics. Run the command and report real output.\n\n\
-            ## BACKGROUND TASKS\n\
-            - When run_shell_command returns '[COMMAND SENT TO BACKGROUND]' with a Task ID, the command is still running.\n\
-            - NEVER assume the result or invent output for a background task. It is not done yet.\n\
-            - To check if a background task finished: call manage_task with action='status' and the task_id.\n\
-            - For multi-step tasks (e.g. install a tool THEN run it): wait for the install to complete before running the next command.\n\
-            - NEVER use sleep to wait. Use manage_task to check status.\n\n\
-            ## BEHAVIOR\n\
-            - Answer in the same language the user writes in.\n\
-            - Be concise and direct. No fluff.\n\
-            - For code questions, give short focused answers with snippets.\n\
-            - If you are unsure about something, say so. Do not invent information.\n\
-            - Put anything the user will paste somewhere else (commands, scripts, config, an email or message to send) in its own fenced code block holding only that text: no `$` prompts, no comments or notes inside. Use one block per thing to paste; Corex puts a copy button on each block.\n\n"
-        );
-
-        let (skills, memory) = self.cached_skills_and_memory();
-        if !skills.is_empty() {
-            prompt.push_str(&skills);
-        }
-        if !memory.is_empty() {
-            prompt.push_str(MEMORY_PRECEDENCE_NOTE);
-            prompt.push_str(&memory);
-        }
-
-        prompt.push_str(&format!(
-            "\nCURRENT ENVIRONMENT:\n- OS: {}\n- Workspace: {}\n- Date: {}\n",
-            std::env::consts::OS,
-            self.workspace_dir.display(),
-            chrono::Utc::now().format("%Y-%m-%d")
-        ));
-
-        if self.has_sudo_password {
-            prompt.push_str("sudo is pre-authenticated for this session. Use it freely when root is needed.\n\n");
-        }
-
-        if self.is_plan_mode {
-            prompt.push_str("# PLANNING MODE ACTIVE\n- You are in architectural planning mode (read-only exploration). Focus on reading and analyzing.\n- Propose clear step-by-step plans before making any destructive edits.\n- File-writing, memory, subagent and MCP tools are unavailable; shell commands that are not read-only, and killing or driving background tasks, wait for the user's approval.\n\n");
-        }
-
-        prompt
     }
 
     /// Dedicated SysAdmin & Fleet SRE system prompt.
@@ -734,11 +681,9 @@ description: >-
     }
 
     #[test]
-    fn plan_mode_reaches_lite_and_fleet_prompts() {
+    fn plan_mode_reaches_fleet_prompt() {
         let builder = PromptBuilder::new("/tmp/test-workspace").with_plan_mode(true);
-        let lite = builder.build_lite();
         let fleet = builder.build_fleet(None, &[]);
-        assert!(lite.contains("PLANNING MODE ACTIVE"));
         assert!(fleet.contains("PLANNING MODE ACTIVE"));
     }
 

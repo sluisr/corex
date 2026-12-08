@@ -12,6 +12,7 @@ use crate::theme::Theme;
 
 const CONTEXT_LIMITS: [Option<usize>; 5] = [None, Some(128_000), Some(256_000), Some(512_000), Some(1_000_000)];
 const RECENT_IMAGES: [usize; 5] = [1, 3, 5, 10, 0];
+const EDIT_DIFF_LINES: [usize; 5] = [5, 15, 30, 60, 0];
 const LABEL_WIDTH: usize = 22;
 const VALUE_WIDTH: usize = 14;
 
@@ -20,23 +21,39 @@ pub enum Setting {
     ContextLimit,
     AutoCompact,
     RecentImages,
+    EditDiff,
+    EditDiffLines,
     WheelAcceleration,
     Notifications,
     DeepseekWebTools,
-    LocalPromptLite,
     Temperature,
 }
 
-pub const SETTINGS: [Setting; 8] = [
+pub const SETTINGS: [Setting; 9] = [
     Setting::ContextLimit,
     Setting::AutoCompact,
     Setting::Temperature,
     Setting::RecentImages,
+    Setting::DeepseekWebTools,
+    Setting::EditDiff,
+    Setting::EditDiffLines,
     Setting::WheelAcceleration,
     Setting::Notifications,
-    Setting::DeepseekWebTools,
-    Setting::LocalPromptLite,
 ];
+
+fn category(setting: Setting) -> &'static str {
+    match setting {
+        Setting::ContextLimit
+        | Setting::AutoCompact
+        | Setting::Temperature
+        | Setting::RecentImages
+        | Setting::DeepseekWebTools => "Model & Context",
+        Setting::EditDiff
+        | Setting::EditDiffLines
+        | Setting::WheelAcceleration
+        | Setting::Notifications => "Interface & Alerts",
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct SettingsDialogState {
@@ -66,7 +83,7 @@ impl SettingsDialogState {
     }
 
     pub fn dialog_height(&self, screen_height: u16) -> u16 {
-        docked_height(self.rows.len(), screen_height).saturating_sub(2)
+        docked_height(build_display_rows(&self.rows).len(), screen_height).saturating_sub(2)
     }
 
     fn selected_setting(&self) -> Option<Setting> {
@@ -118,10 +135,11 @@ pub fn apply(cfg: &mut Config, setting: Setting, forward: bool) {
         Setting::AutoCompact => cfg.auto_compact = !cfg.auto_compact,
         Setting::Temperature => cfg.temperature_enabled = !cfg.temperature_enabled,
         Setting::RecentImages => cfg.recent_images = step(&RECENT_IMAGES, cfg.recent_images, forward),
+        Setting::EditDiff => cfg.edit_diff = !cfg.edit_diff,
+        Setting::EditDiffLines => cfg.edit_diff_lines = step(&EDIT_DIFF_LINES, cfg.edit_diff_lines, forward),
         Setting::WheelAcceleration => cfg.wheel_acceleration = step(&WheelAcceleration::ALL, cfg.wheel_acceleration, forward),
         Setting::Notifications => cfg.notifications = !cfg.notifications,
         Setting::DeepseekWebTools => cfg.deepseek_web_tools = !cfg.deepseek_web_tools,
-        Setting::LocalPromptLite => cfg.local_prompt_lite = !cfg.local_prompt_lite,
     }
 }
 
@@ -140,15 +158,22 @@ fn on_off(on: bool) -> String {
 fn toggle(cfg: &Config, setting: Setting) -> Option<bool> {
     match setting {
         Setting::AutoCompact => Some(cfg.auto_compact),
+        Setting::EditDiff => Some(cfg.edit_diff),
         Setting::Temperature => Some(cfg.temperature_enabled),
         Setting::Notifications => Some(cfg.notifications),
         Setting::DeepseekWebTools => Some(cfg.deepseek_web_tools),
-        Setting::LocalPromptLite => Some(cfg.local_prompt_lite),
         _ => None,
     }
 }
 
+fn is_enabled(cfg: &Config, setting: Setting) -> bool {
+    !matches!(setting, Setting::EditDiffLines) || cfg.edit_diff
+}
+
 fn value_style(cfg: &Config, setting: Setting, theme: &Theme) -> Style {
+    if !is_enabled(cfg, setting) {
+        return Style::default().fg(theme.dark_gray);
+    }
     match toggle(cfg, setting) {
         Some(true) => Style::default().fg(theme.success),
         Some(false) => Style::default().fg(theme.dark_gray),
@@ -162,10 +187,11 @@ pub fn label(setting: Setting) -> &'static str {
         Setting::AutoCompact => "Auto-compact",
         Setting::Temperature => "Temperature",
         Setting::RecentImages => "Images per request",
+        Setting::EditDiff => "Edit viewer",
+        Setting::EditDiffLines => "Edit viewer lines",
         Setting::WheelAcceleration => "Scroll acceleration",
         Setting::Notifications => "Notifications",
         Setting::DeepseekWebTools => "DeepSeek web tools",
-        Setting::LocalPromptLite => "Lite prompt (local)",
     }
 }
 
@@ -178,10 +204,14 @@ pub fn value(cfg: &Config, setting: Setting) -> String {
             0 => "all".to_string(),
             n => n.to_string(),
         },
+        Setting::EditDiff => on_off(cfg.edit_diff),
+        Setting::EditDiffLines => match cfg.edit_diff_lines {
+            0 => "all".to_string(),
+            n => n.to_string(),
+        },
         Setting::WheelAcceleration => cfg.wheel_acceleration.label().to_string(),
         Setting::Notifications => on_off(cfg.notifications),
         Setting::DeepseekWebTools => on_off(cfg.deepseek_web_tools),
-        Setting::LocalPromptLite => on_off(cfg.local_prompt_lite),
     }
 }
 
@@ -196,14 +226,38 @@ fn hint(cfg: &Config, setting: Setting) -> String {
         Setting::AutoCompact => "summarize old turns when the context fills".to_string(),
         Setting::Temperature => "send and show it, only where the provider accepts one".to_string(),
         Setting::RecentImages => "newest images uploaded; older ones become a path".to_string(),
+        Setting::EditDiff => "show the lines each edit changed in the conversation".to_string(),
+        Setting::EditDiffLines => "diff rows shown before Ctrl+O expands the rest".to_string(),
         Setting::WheelAcceleration => match cfg.wheel_acceleration.thresholds() {
             None => "always 1 line per wheel event".to_string(),
             Some((two, three)) => format!("fast wheel: 2 lines at {two}+ events/120ms, 3 at {three}+"),
         },
         Setting::Notifications => "bell and desktop alert on approvals or long turns".to_string(),
         Setting::DeepseekWebTools => "deepseek-flash + thinking search on DeepSeek's side".to_string(),
-        Setting::LocalPromptLite => "shorter system prompt for small local models".to_string(),
     }
+}
+
+enum DisplayRow {
+    Header(&'static str),
+    Spacer,
+    Item(usize),
+}
+
+fn build_display_rows(rows: &[Setting]) -> Vec<DisplayRow> {
+    let mut out = Vec::with_capacity(rows.len() + 4);
+    let mut last_cat = "";
+    for (i, &setting) in rows.iter().enumerate() {
+        let cat = category(setting);
+        if cat != last_cat {
+            if !last_cat.is_empty() {
+                out.push(DisplayRow::Spacer);
+            }
+            out.push(DisplayRow::Header(cat));
+            last_cat = cat;
+        }
+        out.push(DisplayRow::Item(i));
+    }
+    out
 }
 
 pub fn render_settings_dialog(frame: &mut Frame, area: Rect, state: &SettingsDialogState, cfg: &Config, theme: &Theme) {
@@ -227,26 +281,39 @@ pub fn render_settings_dialog(frame: &mut Frame, area: Rect, state: &SettingsDia
     );
 
     let selected = state.selected.min(state.rows.len().saturating_sub(1));
-    let visible = (rows[1].height as usize).max(1);
-    let offset = (selected + 1).saturating_sub(visible);
-    let lines: Vec<Line<'static>> = state
-        .rows
+    let display_rows = build_display_rows(&state.rows);
+    let selected_display = display_rows
         .iter()
-        .enumerate()
+        .position(|r| matches!(r, DisplayRow::Item(i) if *i == selected))
+        .unwrap_or(0);
+
+    let visible = (rows[1].height as usize).max(1);
+    let offset = (selected_display + 1).saturating_sub(visible);
+    let lines: Vec<Line<'static>> = display_rows
+        .iter()
         .skip(offset)
         .take(visible)
-        .map(|(i, &setting)| {
-            let kind = Row::of(i == selected, true);
-            let mut spans = vec![
-                rail(kind, theme),
-                Span::styled(pad_right(label(setting), LABEL_WIDTH), row_text(kind, theme.foreground, theme)),
-                Span::styled(pad_right(&format!("‹ {} ›", value(cfg, setting)), VALUE_WIDTH), value_style(cfg, setting, theme)),
-            ];
-            if !compact {
-                let room = width.saturating_sub(3 + LABEL_WIDTH + VALUE_WIDTH + 1);
-                spans.push(Span::styled(fit_text(&hint(cfg, setting), room), dim));
+        .map(|row| match *row {
+            DisplayRow::Spacer => Line::from(""),
+            DisplayRow::Header(cat) => Line::from(Span::styled(
+                format!("   {cat}"),
+                Style::default().fg(theme.muted).add_modifier(Modifier::BOLD),
+            )),
+            DisplayRow::Item(i) => {
+                let setting = state.rows[i];
+                let kind = Row::of(i == selected, true);
+                let label_color = if is_enabled(cfg, setting) { theme.foreground } else { theme.dark_gray };
+                let mut spans = vec![
+                    rail(kind, theme),
+                    Span::styled(pad_right(label(setting), LABEL_WIDTH), row_text(kind, label_color, theme)),
+                    Span::styled(pad_right(&format!("‹ {} ›", value(cfg, setting)), VALUE_WIDTH), value_style(cfg, setting, theme)),
+                ];
+                if !compact {
+                    let room = width.saturating_sub(3 + LABEL_WIDTH + VALUE_WIDTH + 1);
+                    spans.push(Span::styled(fit_text(&hint(cfg, setting), room), dim));
+                }
+                highlight_cursor(kind, Line::from(spans), width, theme)
             }
-            highlight_cursor(kind, Line::from(spans), width, theme)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), rows[1]);
@@ -308,9 +375,9 @@ mod tests {
         let draw = |cfg: &Config| {
             let mut state = SettingsDialogState::default();
             state.open(cfg);
-            let h = state.dialog_height(20);
-            let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-            terminal.draw(|f| render_settings_dialog(f, Rect::new(0, 20 - h, 100, h), &state, cfg, &Theme::default())).unwrap();
+            let h = state.dialog_height(30);
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| render_settings_dialog(f, Rect::new(0, 30 - h, 100, h), &state, cfg, &Theme::default())).unwrap();
             terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect::<String>()
         };
         let deepseek = Config { active_provider: Some("deepseek".into()), ..Config::default() };
@@ -337,6 +404,6 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, h)).unwrap();
         terminal.draw(|f| render_settings_dialog(f, Rect::new(0, h - height, 100, height), &state, &cfg, &Theme::default())).unwrap();
         let screen: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-        assert!(screen.contains(label(Setting::LocalPromptLite)));
+        assert!(screen.contains(label(Setting::Notifications)));
     }
 }

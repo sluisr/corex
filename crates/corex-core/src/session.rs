@@ -242,11 +242,11 @@ impl Session {
     }
 
     pub fn sessions_dir() -> PathBuf {
-        crate::config::corex_home().join("sessions")
+        crate::config::corex_state_dir().join("sessions")
     }
 
     pub fn fleet_sessions_dir() -> PathBuf {
-        crate::config::corex_home().join("fleet_sessions")
+        crate::config::corex_state_dir().join("fleet_sessions")
     }
 
     pub fn is_fleet(&self) -> bool {
@@ -325,6 +325,9 @@ impl Session {
     }
 
     fn save_owned_in(mut self, dir: &Path) -> Result<()> {
+        if self.tag.is_none() && !self.messages.iter().any(|m| m.role == "user") {
+            return Ok(());
+        }
         crate::secure_fs::ensure_private_dir(dir)?;
         let safe_id: String = self
             .id

@@ -598,7 +598,7 @@ impl Tool for ManageTaskTool {
     }
 
     fn description(&self) -> &'static str {
-        "Manage background tasks. Actions: 'list' (list running and completed background tasks), 'kill' (cancel/terminate execution), 'status' (inspect task status, duration, and output log), 'send_input' (send stdin to running task)."
+        "Manage background tasks. Actions: 'list', 'kill', 'status', 'send_input'. Do NOT poll 'status' repeatedly on running tasks; Corex notifies automatically via TASK_DONE when finished. Only inspect 'status' when the user asks or it is urgently needed."
     }
 
     fn parameters(&self) -> serde_json::Value {

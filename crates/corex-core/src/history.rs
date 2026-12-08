@@ -1,15 +1,12 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use directories::BaseDirs;
 
 pub struct HistoryStore;
 
 impl HistoryStore {
     fn history_file_path() -> PathBuf {
-        let dir = BaseDirs::new()
-            .map(|d| d.home_dir().join(".corex"))
-            .unwrap_or_else(|| PathBuf::from(".corex"));
+        let dir = crate::config::corex_state_dir();
         let _ = crate::secure_fs::ensure_private_dir(&dir);
         dir.join("history")
     }

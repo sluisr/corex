@@ -540,6 +540,11 @@ pub fn edit_diff_rows(tool_name: &str, raw_args: &str) -> Vec<DiffRow> {
             .and_then(|p| p.as_str())
             .map(patch_rows)
             .unwrap_or_default(),
+        "write_file" => args
+            .get("content")
+            .and_then(|c| c.as_str())
+            .map(|c| c.lines().map(|l| DiffRow::Added(l.to_string())).collect())
+            .unwrap_or_default(),
         "edit" | "replace" => {
             let old = args.get("old_string").or_else(|| args.get("old")).and_then(|s| s.as_str());
             let new = args.get("new_string").or_else(|| args.get("new")).and_then(|s| s.as_str());
@@ -608,6 +613,9 @@ fn patch_rows(patch: &str) -> Vec<DiffRow> {
             rows.push(DiffRow::Removed(body.to_string()));
         } else if let Some(body) = line.strip_prefix(' ') {
             rows.push(DiffRow::Context(body.to_string()));
+        } else if in_hunks && line.is_empty() {
+            // Models (and editors) strip the lone space of a blank context line.
+            rows.push(DiffRow::Context(String::new()));
         }
     }
     rows

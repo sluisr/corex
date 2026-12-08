@@ -42,10 +42,9 @@ use crate::types::{Tool, ToolContext, ToolOutput};
 const BASH_SHOPT_GUARD: &str = r#"sudo() { local -a _a=(); for _x in "$@"; do [ "$_x" != "-n" ] && [ "$_x" != "--non-interactive" ] && _a+=("$_x"); done; if [ -n "$SUDO_ASKPASS" ]; then command sudo -A "${_a[@]}"; else command sudo "${_a[@]}"; fi; }; "#;
 
 fn askpass_dir() -> PathBuf {
-    if let Some(dir) = BaseDirs::new().map(|d| d.home_dir().join(".corex")) {
-        if corex_core::ensure_private_dir(&dir).is_ok() {
-            return dir;
-        }
+    let dir = corex_core::config::corex_runtime_dir();
+    if corex_core::ensure_private_dir(&dir).is_ok() {
+        return dir;
     }
     #[cfg(unix)]
     // SAFETY: `libc::getuid()` is a POSIX system call that returns the real user ID

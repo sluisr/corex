@@ -966,11 +966,11 @@ fn render_table(rows: &[String], theme: &Theme, max_width: usize) -> Vec<Line<'s
 
     // Proportionally shrink columns if total table width exceeds max_width
     let border_padding_width = 3 + 3 * num_cols;
-    let avail_content_width = max_width.saturating_sub(border_padding_width).max(num_cols * 6);
+    let avail_content_width = max_width.saturating_sub(border_padding_width).max(num_cols);
     let mut total_col_width: usize = col_widths.iter().sum();
 
     if total_col_width > avail_content_width {
-        let min_col_width = 8;
+        let min_col_width = (avail_content_width / num_cols.max(1)).clamp(1, 8);
         // Iteratively shrink the widest columns until total fits within avail_content_width
         while total_col_width > avail_content_width {
             let max_w = *col_widths.iter().max().unwrap_or(&0);
@@ -1442,5 +1442,19 @@ mod code_block_tests {
         assert!(rows.iter().all(|r| unicode_width::UnicodeWidthStr::width(r.as_str()) <= 20), "{rows:#?}");
         assert!(rows[1].starts_with("    │ x"), "{rows:#?}");
         assert!(rows.iter().any(|r| r.starts_with(CODE_RAIL_WRAPPED)), "{rows:#?}");
+    }
+
+    #[test]
+    fn narrow_multi_column_table_preserves_right_borders() {
+        let md = "| Col1 | Col2 | Col3 | Col4 | Col5 |\n|---|---|---|---|---|\n| alpha | beta | gamma | delta | epsilon |";
+        let theme = Theme::default();
+        let lines = render_markdown(md, &theme, 40);
+        for line in &lines {
+            let s: String = line.spans.iter().map(|sp| sp.content.as_ref()).collect();
+            if !s.trim().is_empty() {
+                assert!(unicode_width::UnicodeWidthStr::width(s.as_str()) <= 40, "overflowed 40 cols: {s:?}");
+                assert!(s.ends_with('│') || s.ends_with('┤'), "table line lost right border: {s:?}");
+            }
+        }
     }
 }

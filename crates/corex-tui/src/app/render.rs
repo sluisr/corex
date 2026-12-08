@@ -225,8 +225,22 @@ fn looks_like_diff(rows: &[&str]) -> bool {
     hunk && rows.iter().any(|r| r.starts_with("--- ") || r.starts_with("+++ ") || r.starts_with("diff "))
 }
 
-/// Diff rows of an edit that stay visible while logs are collapsed.
+/// Diff rows of a command log that stay visible while logs are collapsed.
 const COLLAPSED_DIFF_ROWS: usize = 12;
+
+/// Rows of an edit's diff shown while logs are collapsed (`edit_diff_lines` in settings.json).
+pub(crate) const DEFAULT_EDIT_DIFF_LINES: usize = 15;
+
+static EDIT_DIFF_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// `0` shows the whole diff.
+static EDIT_DIFF_LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DEFAULT_EDIT_DIFF_LINES);
+
+/// Applies `edit_diff` / `edit_diff_lines` from settings.json to the renderer.
+pub(crate) fn set_edit_diff(enabled: bool, lines: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    EDIT_DIFF_ENABLED.store(enabled, Relaxed);
+    EDIT_DIFF_LINES.store(lines, Relaxed);
+}
 
 /// True when a file-editing tool reports that the change landed; a failure draws no diff.
 fn edit_result_landed(content: &str) -> bool {
@@ -242,13 +256,19 @@ fn push_edit_diff(
     tool_name: &str,
     raw_args: &str,
     expanded: bool,
+    width: usize,
     theme: &Theme,
 ) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !EDIT_DIFF_ENABLED.load(Relaxed) {
+        return;
+    }
     let rows = edit_diff_rows(tool_name, raw_args);
     if rows.is_empty() {
         return;
     }
-    let shown = if expanded { rows.len() } else { rows.len().min(COLLAPSED_DIFF_ROWS) };
+    let limit = EDIT_DIFF_LINES.load(Relaxed);
+    let shown = if expanded || limit == 0 { rows.len() } else { rows.len().min(limit) };
     for row in &rows[..shown] {
         // The marker decides the colour, so what the edit dropped is painted as prominently as
         // what it added instead of blending into the context: the same language as the legacy
@@ -278,7 +298,8 @@ fn push_edit_diff(
                 Span::styled(body.clone(), Style::default().fg(theme.gray)),
             ]),
         };
-        lines.push(line);
+        // A long source line wraps under its own marker instead of running off the screen.
+        lines.extend(crate::markdown::wrap_spans_with_indent(line.spans, width, "", "        "));
     }
     if shown < rows.len() {
         lines.push(Line::from(vec![
@@ -374,6 +395,7 @@ enum SystemNotice {
     ModelChange,
     Error,
     Checkpoint,
+    Compaction,
     Session,
     Plain,
 }
@@ -395,6 +417,8 @@ impl SystemNotice {
             Self::Error
         } else if first.contains("checkpoint saved") || first.contains("saved with tag") {
             Self::Checkpoint
+        } else if first.starts_with("Context compacted") {
+            Self::Compaction
         } else if first.starts_with("Resumed session") || first.starts_with("Started new chat") {
             Self::Session
         } else {
@@ -626,6 +650,16 @@ pub fn format_system_message(text: &str, theme: &Theme, content_max_width: usize
             Span::styled(first_line.to_string(), Style::default().fg(muted_text)),
         ];
         lines.extend(crate::markdown::wrap_spans_with_indent(save_spans, content_max_width, "", "    "));
+        return lines;
+    }
+
+    if notice == SystemNotice::Compaction {
+        let compact_spans = vec![
+            Span::styled("  · ", Style::default().fg(muted_dim)),
+            Span::styled("[compact] ", Style::default().fg(muted_tag)),
+            Span::styled(first_line.to_string(), Style::default().fg(muted_label)),
+        ];
+        lines.extend(crate::markdown::wrap_spans_with_indent(compact_spans, content_max_width, "", "    "));
         return lines;
     }
 
@@ -1034,7 +1068,7 @@ pub fn render_message_lines(
             // arguments, so without this the conversation would never show the code that moved.
             if denial.is_none() && !legacy_diff && edit_result_landed(content) {
                 if let Some((name, args)) = tool_call {
-                    push_edit_diff(&mut lines, name, args, logs_expanded, theme);
+                    push_edit_diff(&mut lines, name, args, logs_expanded, content_max_width, theme);
                 }
             }
 
@@ -1603,7 +1637,7 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
             }
         }
 
-        if !app.streaming_text.is_empty() {
+        if !app.streaming_text.trim().is_empty() {
             // Re-parse only the active trailing block when streamed text grows past committed
             // block boundaries, avoiding O(N^2) full-buffer markdown re-parsing on long replies.
             let cache_valid = app.streaming_md_cache_len == app.streaming_text.len()
