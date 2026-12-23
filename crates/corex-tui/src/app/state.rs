@@ -113,10 +113,48 @@ impl StatusTransition {
         self.start_time.elapsed() < self.duration && self.current_text != self.target_text
     }
 
-    pub fn render_spans(&self, _theme: &Theme) -> Vec<Span<'static>> {
+    pub fn render_shimmer_spans(&self, theme: &Theme, elapsed_turn: f32) -> Vec<Span<'static>> {
+        if self.is_animating() {
+            return self.render_spans(theme);
+        }
+        let chars: Vec<char> = self.target_text.chars().collect();
+        if chars.is_empty() {
+            return Vec::new();
+        }
+        let span_len = chars.len() as f32 + 24.0;
+        let wave = (elapsed_turn * 6.0) % span_len - 2.0;
+
+        let mut spans = Vec::new();
+        let mut buf = String::new();
+        let mut last_color: Option<Color> = None;
+
+        for (i, ch) in chars.into_iter().enumerate() {
+            let d = (i as f32 - wave).abs();
+            let col = if d < 1.5 {
+                theme.gray
+            } else {
+                theme.dark_gray
+            };
+            if last_color == Some(col) {
+                buf.push(ch);
+            } else {
+                if !buf.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut buf), Style::default().fg(last_color.unwrap())));
+                }
+                buf.push(ch);
+                last_color = Some(col);
+            }
+        }
+        if !buf.is_empty() {
+            spans.push(Span::styled(buf, Style::default().fg(last_color.unwrap())));
+        }
+        spans
+    }
+
+    pub fn render_spans(&self, theme: &Theme) -> Vec<Span<'static>> {
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let total = self.duration.as_secs_f32();
-        let normal_color = Color::Rgb(150, 155, 170);
+        let normal_color = theme.muted;
 
         if elapsed >= total || self.current_text == self.target_text || self.current_text.is_empty() {
             return vec![Span::styled(self.target_text.clone(), Style::default().fg(normal_color))];
@@ -131,8 +169,23 @@ impl StatusTransition {
             return Vec::new();
         }
 
-        // Smooth wave front advancing left-to-right
+        // Smooth wave front advancing left-to-right, using theme-aware colors so both dark and
+        // light terminals maintain readable contrast.
         let wave_pos = progress * (max_len as f32 + 2.5);
+        let crest_color = theme.text_strong;
+        let fading_color = theme.dark_gray;
+        let ahead_color = theme.gray;
+
+        let blend = |from: Color, to: Color, t: f32| -> Color {
+            match (from, to) {
+                (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => Color::Rgb(
+                    (r1 as f32 + (r2 as f32 - r1 as f32) * t) as u8,
+                    (g1 as f32 + (g2 as f32 - g1 as f32) * t) as u8,
+                    (b1 as f32 + (b2 as f32 - b1 as f32) * t) as u8,
+                ),
+                _ => to,
+            }
+        };
 
         let mut spans = Vec::new();
         let mut text_buf = String::new();
@@ -150,23 +203,20 @@ impl StatusTransition {
                     continue; // Old character has dissolved behind the wave
                 }
             } else if dist >= 0.0 {
-                // Crest of the wave: gentle satin sheen as character emerges
+                // Crest of the wave: gentle sheen as character emerges
                 if i < target_chars.len() {
                     let intensity = (dist / 1.5).clamp(0.0, 1.0);
-                    let r = (180.0 - (180.0 - 150.0) * intensity) as u8;
-                    let g = (186.0 - (186.0 - 155.0) * intensity) as u8;
-                    let b = (202.0 - (202.0 - 170.0) * intensity) as u8;
-                    (target_chars[i], Color::Rgb(r, g, b))
+                    (target_chars[i], blend(crest_color, normal_color, intensity))
                 } else if i < current_chars.len() {
                     // Dissolving old tail character
-                    (current_chars[i], Color::Rgb(118, 124, 138))
+                    (current_chars[i], fading_color)
                 } else {
                     continue;
                 }
             } else {
                 // Ahead of the wave: smoothly display previous character awaiting replacement
                 if i < current_chars.len() {
-                    (current_chars[i], Color::Rgb(128, 134, 148))
+                    (current_chars[i], ahead_color)
                 } else {
                     continue;
                 }
@@ -308,19 +358,24 @@ pub struct App {
     pub streaming_server_tool_calls: Option<serde_json::Value>,
 
     pub pending_confirmation: Option<PendingToolBatch>,
+    pub pending_mcp_elicitations: std::collections::VecDeque<corex_tools::mcp::PendingMcpElicitation>,
     pub user_dialog: UserDialogState,
     pub rewind_dialog: crate::rewind_dialog::RewindDialog,
     pub model_dialog: ModelDialogState,
     pub session_dialog: SessionDialogState,
     pub tasks_dialog: crate::tasks_dialog::TasksDialogState,
+    pub agents_dialog: crate::agents_dialog::AgentsDialogState,
     pub settings_dialog: crate::settings_dialog::SettingsDialogState,
     pub auth_dialog: AuthDialogState,
     pub sudo_dialog: SudoDialogState,
+    pub retried_sudo_calls: std::collections::HashSet<String>,
     pub fleet_dialog: FleetDialogState,
     pub fleet_session: Option<Session>,
     pub normal_session_stash: Option<Session>,
     pub cancel_token: Option<CancellationToken>,
     pub in_flight_tool_calls: usize,
+    pub autonomous_turns: usize,
+    pub paused_by_turn_guard: bool,
     pub response_prefix: Option<String>,
 
     pub scroll_offset: usize,
@@ -343,6 +398,7 @@ pub struct App {
     pub drag_point: Option<(u16, u16)>,
     /// Shown in the empty prompt for a moment after a selection is copied.
     pub copy_notice: Option<(Instant, &'static str)>,
+    pub last_promoted_primary: Option<String>,
     pub copied_block: Option<(usize, Instant)>,
     pub copy_headers: crate::app::copy::CopyHeaders,
     /// Under tmux a selection ends on release, as tmux's own does.
@@ -395,6 +451,7 @@ pub struct App {
     pub cached_render_width: usize,
     pub cached_session_id: String,
     pub cached_logs_expanded: bool,
+    pub cached_display_key: u64,
     pub(crate) message_clock: super::browser_run::MessageClock,
     /// Parsed markdown of `streaming_text`, reused across frames until the text grows.
     pub streaming_md_cache: Vec<Line<'static>>,
@@ -403,8 +460,19 @@ pub struct App {
     pub streaming_md_cache_len: usize,
     pub streaming_md_cache_width: usize,
     pub footer_model: Option<FooterModel>,
+    /// Cached `session.context_tokens()` keyed by `(session_id, msg_count, total_prompt_tokens, last_msg_len)`
+    /// so typing never rescans the full message history on every keypress.
+    pub cached_context_tokens: Option<(String, usize, u64, usize, usize)>,
+    /// Permission mode last written to (or read from) this directory's `mode.json`.
+    pub saved_mode: corex_core::config::ProjectMode,
     pub active_background_pids: HashSet<u32>,
     pub pending_task_wakeup: bool,
+    pub deferred_wakeup_at: Option<std::time::Instant>,
+    pub session_lease: Option<corex_core::SessionLease>,
+    pub is_resumed_session: bool,
+    pub btw_rx: Option<tokio::sync::oneshot::Receiver<Result<String, String>>>,
+    pub btw_cancel: Option<CancellationToken>,
+    pub last_btw_answer: Option<String>,
     pub retried_unexpected_stop: bool,
     pub current_generation_id: u64,
     pub update_available: Arc<std::sync::Mutex<Option<String>>>,
@@ -412,8 +480,9 @@ pub struct App {
     pub status_transition: StatusTransition,
     pub last_chat_rect: Option<Rect>,
     pub visible_line_widths: Vec<u16>,
-    pub balance_tx: mpsc::Sender<Result<corex_core::types::BalanceResponse, String>>,
-    pub balance_rx: mpsc::Receiver<Result<corex_core::types::BalanceResponse, String>>,
+    pub balance_tx: mpsc::Sender<(u64, Result<corex_core::types::BalanceResponse, String>)>,
+    pub balance_rx: mpsc::Receiver<(u64, Result<corex_core::types::BalanceResponse, String>)>,
+    pub balance_gen: u64,
     pub is_checking_balance: bool,
     pub pending_balance_msg_index: Option<usize>,
     /// Background `/compact` result (`(compacted_messages, notice_or_err)`) so manual compaction never freezes the TUI.

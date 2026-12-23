@@ -1,3 +1,4 @@
+pub mod agents_dialog;
 pub mod app;
 pub mod ascii;
 pub mod auth_dialog;

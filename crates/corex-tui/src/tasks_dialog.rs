@@ -58,9 +58,13 @@ pub fn task_list(mgr: &TaskManager, show_all: bool) -> TaskList {
             let running = p.is_active();
             let exit_code = p.get_exit_code();
             let finished = p.get_finished_at();
+            // Any finished command that never detached to background (normal synchronous shell
+            // tool calls) is folded by default alongside sub-second background tasks, so `/tasks`
+            // only displays real background tasks and currently running processes unless `show_all`.
             let quick = !running
-                && exit_code == Some(0)
-                && finished.is_some_and(|f| (f - p.started_at).num_milliseconds() < QUICK_MILLIS);
+                && (!p.is_backgrounded()
+                    || (exit_code == Some(0)
+                        && finished.is_some_and(|f| (f - p.started_at).num_milliseconds() < QUICK_MILLIS)));
             let row = TaskRow { pid: p.pid, command: p.command.clone(), running, exit_code, duration: p.duration_str() };
             (row, finished.unwrap_or(p.started_at), quick)
         })
@@ -74,7 +78,10 @@ pub fn task_list(mgr: &TaskManager, show_all: bool) -> TaskList {
 }
 
 pub fn dialog_height(screen_height: u16) -> u16 {
-    docked_height(LIST_ROWS + 1 + TAIL_ROWS, screen_height).saturating_sub(1)
+    docked_height(LIST_ROWS + 1 + TAIL_ROWS, screen_height)
+        .saturating_sub(1)
+        .max(screen_height.min(6))
+        .min(screen_height)
 }
 
 impl TasksDialogState {
@@ -102,7 +109,7 @@ impl TasksDialogState {
                 KeyCode::Backspace => {
                     input.pop();
                 }
-                KeyCode::Char(c) => input.push(c),
+                KeyCode::Char(c) if !c.is_control() => input.push(c),
                 _ => {}
             }
             return TasksAction::None;
@@ -228,7 +235,7 @@ pub fn render_tasks_dialog(frame: &mut Frame, area: Rect, state: &mut TasksDialo
     frame.render_widget(Paragraph::new(lines), rows[1]);
 
     frame.render_widget(
-        Paragraph::new(Span::styled("─".repeat(width), Style::default().fg(theme.border_dim))),
+        Paragraph::new(Span::styled("─".repeat(width), Style::default().fg(theme.rule))),
         rows[2],
     );
 
@@ -247,12 +254,16 @@ pub fn render_tasks_dialog(frame: &mut Frame, area: Rect, state: &mut TasksDialo
     frame.render_widget(Paragraph::new(tail_lines), rows[3]);
 
     let footer = match (&state.input, selected) {
-        (Some(input), Some(row)) => Line::from(vec![
-            Span::styled(format!(" send to {}: ", row.pid), Style::default().fg(theme.text_strong)),
-            Span::styled(input.clone(), Style::default().fg(theme.foreground)),
-            Span::styled(crate::cursor::block(), Style::default().fg(theme.accent_yellow)),
-            Span::styled("   enter send · esc cancel", dim),
-        ]),
+        (Some(input), Some(row)) => {
+            let mut spans = vec![
+                Span::styled(format!(" send to {}: ", row.pid), Style::default().fg(theme.text_strong)),
+                Span::styled(input.clone(), Style::default().fg(theme.foreground)),
+                Span::styled(crate::cursor::block(), Style::default().fg(theme.accent_yellow)),
+                Span::raw("   "),
+            ];
+            spans.extend(key_hints(&[("enter", "send"), ("esc", "cancel")], theme));
+            Line::from(spans)
+        }
         _ => {
             let mut pairs = vec![("↑↓", "select"), ("enter", "details")];
             if selected.is_some_and(|r| r.running) {
@@ -348,5 +359,27 @@ mod tests {
         assert!(screen.contains("test b ... ok"), "{screen}");
         assert!(screen.contains("k kill") && screen.contains("esc close"), "{screen}");
         assert!(!screen.contains("git status"), "{screen}");
+    }
+
+    #[test]
+    fn finished_synchronous_foreground_commands_stay_hidden_from_tasks_by_default() {
+        let mut mgr = TaskManager::new();
+        // Simulates a 6-second foreground `grep` that exited with status 1 without ever backgrounding.
+        let finished = Some(Utc::now());
+        mgr.register(
+            99,
+            "grep -rn missing src/".to_string(),
+            Arc::new(Mutex::new(String::new())),
+            Arc::new(Mutex::new(false)),
+            Arc::new(Mutex::new(finished)),
+            Arc::new(Mutex::new(Some(1))),
+            Arc::new(Mutex::new(false)), // is_background = false!
+            None,
+        );
+        let default_list = task_list(&mgr, false);
+        assert!(default_list.rows.is_empty(), "foreground sync commands must not clutter /tasks");
+        assert_eq!(default_list.hidden, 1);
+        assert_eq!(task_list(&mgr, true).rows.len(), 1);
+        assert_eq!(mgr.list(), "No background tasks found in this session.");
     }
 }

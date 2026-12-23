@@ -17,8 +17,13 @@ pub fn format_call_preview(call: &ToolCall, registry: &corex_tools::ToolRegistry
         .unwrap_or(serde_json::Value::Null);
     let tool = registry.get(&call.function.name);
     let canon_name = corex_tools::grouped::canonical_name(&call.function.name, &args_json);
-    if call.function.name == "run_shell_command" {
-        if let Some(cmd) = args_json.get("command").and_then(|c| c.as_str()) {
+    if policy::canonical_tool_name(&call.function.name) == "run_shell_command" {
+        if let Some(cmd) = args_json
+            .get("command")
+            .or_else(|| args_json.get("cmd"))
+            .or_else(|| args_json.get("CommandLine"))
+            .and_then(|c| c.as_str())
+        {
             return cmd.to_string();
         }
     } else if canon_name == "delegate_subagent" {
@@ -73,11 +78,15 @@ pub(super) fn tool_context(app: &App) -> ToolContext {
 /// The first shell command in `calls` that needs sudo, in the form the password dialog shows.
 pub(super) fn first_sudo_command(calls: &[ToolCall]) -> Option<String> {
     calls.iter().find_map(|c| {
-        if c.function.name != "run_shell_command" {
+        if policy::canonical_tool_name(&c.function.name) != "run_shell_command" {
             return None;
         }
         let args_json = corex_core::parse_lenient_json(&c.function.arguments).ok()?;
-        let cmd = args_json.get("command")?.as_str()?;
+        let cmd = args_json
+            .get("command")
+            .or_else(|| args_json.get("cmd"))
+            .or_else(|| args_json.get("CommandLine"))?
+            .as_str()?;
         command_requires_sudo(cmd).then(|| extract_first_sudo_command(cmd).unwrap_or_else(|| cmd.to_string()))
     })
 }
@@ -131,11 +140,18 @@ pub(super) fn run_tools_in_parallel(app: &mut App, calls: Vec<ToolCall>, context
     let tx = event_tx;
     let registry = app.tool_registry.clone();
     let gen = app.current_generation_id;
+    let cancel_token = app
+        .cancel_token
+        .get_or_insert_with(tokio_util::sync::CancellationToken::new)
+        .clone();
 
     tokio::spawn(async move {
         let calls_count = calls.len();
         if calls_count > 1 {
-            let summary = if calls.iter().all(|c| c.function.name == "run_shell_command" || c.function.name == "execute_command") {
+            let summary = if calls
+                .iter()
+                .all(|c| policy::canonical_tool_name(&c.function.name) == "run_shell_command")
+            {
                 format!("Running {} commands in parallel...", calls_count)
             } else {
                 format!("Running {} tasks in parallel...", calls_count)
@@ -152,14 +168,19 @@ pub(super) fn run_tools_in_parallel(app: &mut App, calls: Vec<ToolCall>, context
             let reg = registry.clone();
             let ctx = context.clone();
             let tx_call = tx.clone();
+            let token = cancel_token.clone();
             handles.push(tokio::spawn(async move {
-                run_one_tool(&reg, call, &ctx, gen, &tx_call).await;
+                corex_tools::shell::TOOL_CANCEL_TOKEN
+                    .scope(token.clone(), run_one_tool(&reg, call, &ctx, gen, &tx_call, &token))
+                    .await;
             }));
         }
         for h in handles {
             let _ = h.await;
         }
-        let _ = tx.send((gen, StreamEvent::AllToolsDone)).await;
+        if !cancel_token.is_cancelled() {
+            let _ = tx.send((gen, StreamEvent::AllToolsDone)).await;
+        }
     });
 }
 
@@ -172,8 +193,14 @@ pub(super) fn run_single_tool(app: &mut App, call: ToolCall, event_tx: EventTx) 
     let registry = app.tool_registry.clone();
     let context = tool_context(app);
     let gen = app.current_generation_id;
+    let cancel_token = app
+        .cancel_token
+        .get_or_insert_with(tokio_util::sync::CancellationToken::new)
+        .clone();
     tokio::spawn(async move {
-        run_one_tool(&registry, call, &context, gen, &event_tx).await;
+        corex_tools::shell::TOOL_CANCEL_TOKEN
+            .scope(cancel_token.clone(), run_one_tool(&registry, call, &context, gen, &event_tx, &cancel_token))
+            .await;
     });
 }
 
@@ -189,7 +216,17 @@ fn tool_result_payload(output: corex_tools::types::ToolOutput) -> (String, bool)
 }
 
 /// Executes `call`, logs it to the forensic trail and reports its start and its output.
-async fn run_one_tool(registry: &corex_tools::ToolRegistry, call: ToolCall, ctx: &ToolContext, gen: u64, tx: &EventTx) {
+async fn run_one_tool(
+    registry: &corex_tools::ToolRegistry,
+    call: ToolCall,
+    ctx: &ToolContext,
+    gen: u64,
+    tx: &EventTx,
+    cancel_token: &tokio_util::sync::CancellationToken,
+) {
+    if cancel_token.is_cancelled() {
+        return;
+    }
     let call_id = call.id;
     let tool_name = call.function.name;
     let args_str = call.function.arguments;
@@ -207,6 +244,9 @@ async fn run_one_tool(registry: &corex_tools::ToolRegistry, call: ToolCall, ctx:
         },
         Err(e) => (format!("Error executing {}: invalid tool arguments JSON: {}", tool_name, e), false),
     };
+    if cancel_token.is_cancelled() {
+        return;
+    }
     let duration_ms = start_tool.elapsed().as_millis();
     corex_core::ForensicLogger::log_tool_call(&tool_name, &call_id, &args_str, &output, duration_ms, success);
     // Spill oversized outputs on the background worker task so the main TUI event loop thread
@@ -237,7 +277,11 @@ pub(super) fn run_user_shell(app: &mut App, command: String) {
     tokio::spawn(async move {
         let args = serde_json::json!({ "command": command });
         let start = Instant::now();
-        let output = match registry.execute("run_shell_command", args.clone(), &context).await {
+        let token = tokio_util::sync::CancellationToken::new();
+        let output = match corex_tools::shell::TOOL_CANCEL_TOKEN
+            .scope(token, registry.execute("run_shell_command", args.clone(), &context))
+            .await
+        {
             Ok(o) => o,
             Err(e) => corex_tools::types::ToolOutput::error(format!("Error: {e}")),
         };
@@ -286,6 +330,12 @@ fn user_shell_report(command: &str, output: &str, is_error: bool, secs: f32) -> 
 /// (feeding the user's answers to the `ask_user` call), then triggers the next
 /// agent turn via `AllToolsDone`.
 pub(super) fn finish_ask_user(app: &mut App, event_tx: EventTx) {
+    if let Some((reply_tx, response)) = app.user_dialog.take_mcp_elicitation_response() {
+        app.user_dialog.close();
+        let _ = reply_tx.send(response);
+        return;
+    }
+
     let tx = event_tx;
     let registry = app.tool_registry.clone();
     let gen = app.current_generation_id;
@@ -312,6 +362,7 @@ pub(super) fn finish_ask_user(app: &mut App, event_tx: EventTx) {
 
             if requires_confirmation {
                 app.pending_confirmation = Some(pending_batch(app, remaining_calls));
+                app.scroll_to_bottom();
             } else if let Some(sudo_cmd) = sudo_needed_cmd {
                 app.sudo_dialog.open_batch(remaining_calls, sudo_cmd);
             }
@@ -321,6 +372,10 @@ pub(super) fn finish_ask_user(app: &mut App, event_tx: EventTx) {
 
     app.in_flight_tool_calls += calls.len();
     app.is_streaming = true;
+    let cancel_token = app
+        .cancel_token
+        .get_or_insert_with(tokio_util::sync::CancellationToken::new)
+        .clone();
 
     tokio::spawn(async move {
         let mut handles = Vec::new();
@@ -344,15 +399,20 @@ pub(super) fn finish_ask_user(app: &mut App, event_tx: EventTx) {
                 let reg = registry.clone();
                 let ctx = context.clone();
                 let tx_call = tx.clone();
+                let token = cancel_token.clone();
                 handles.push(tokio::spawn(async move {
-                    run_one_tool(&reg, call, &ctx, gen, &tx_call).await;
+                    corex_tools::shell::TOOL_CANCEL_TOKEN
+                        .scope(token.clone(), run_one_tool(&reg, call, &ctx, gen, &tx_call, &token))
+                        .await;
                 }));
             }
         }
         for h in handles {
             let _ = h.await;
         }
-        let _ = tx.send((gen, StreamEvent::AllToolsDone)).await;
+        if !cancel_token.is_cancelled() {
+            let _ = tx.send((gen, StreamEvent::AllToolsDone)).await;
+        }
     });
 }
 

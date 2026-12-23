@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+#[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::ClientOptions;
 
 use crate::cdp::Cdp;
 use crate::diagnostics::{
@@ -14,21 +17,23 @@ use crate::diagnostics::{
 };
 use crate::host::{
     browser_config_dirs_named, host_log_path, hosts_dir, install_native_host, launcher_path,
-    HOST_NAME,
 };
+#[cfg(unix)]
+use crate::host::HOST_NAME;
 
 const WAIT_INSTALLED: Duration = Duration::from_secs(12);
 const WAIT_UNINSTALLED: Duration = Duration::from_millis(1500);
 
 async fn try_hosts_with_path() -> Option<(Arc<Cdp>, PathBuf)> {
     let dir = hosts_dir();
+    let expected_ext = if cfg!(windows) { "pipe" } else { "sock" };
     let sockets: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return Vec::new();
         };
         let mut list: Vec<_> = entries
             .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sock"))
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == expected_ext))
             .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
             .collect();
         list.sort_by_key(|entry| std::cmp::Reverse(entry.0));
@@ -38,7 +43,14 @@ async fn try_hosts_with_path() -> Option<(Arc<Cdp>, PathBuf)> {
     .unwrap_or_default();
 
     for path in sockets {
-        match UnixStream::connect(&path).await {
+        #[cfg(unix)]
+        let connect_res = UnixStream::connect(&path).await;
+        #[cfg(windows)]
+        let connect_res = match std::fs::read_to_string(&path) {
+            Ok(name) => ClientOptions::new().open(name.trim()),
+            Err(e) => Err(e),
+        };
+        match connect_res {
             Ok(stream) => {
                 if let Ok((socket, _)) =
                     tokio_tungstenite::client_async("ws://corex.local/", stream).await
@@ -76,7 +88,17 @@ async fn collect_disk_diagnostics(
         let mut manifests_installed = Vec::new();
         for (name, dir) in &browsers_detected {
             extensions.extend(find_extensions_in_browser_dir(name, dir));
-            let manifest = dir.join("NativeMessagingHosts").join(format!("{HOST_NAME}.json"));
+            #[cfg(unix)]
+            {
+                let manifest = dir.join("NativeMessagingHosts").join(format!("{HOST_NAME}.json"));
+                if manifest.is_file() {
+                    manifests_installed.push(manifest);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let manifest = crate::host::windows_manifest_path();
             if manifest.is_file() {
                 manifests_installed.push(manifest);
             }

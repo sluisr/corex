@@ -8,6 +8,8 @@ pub mod grep;
 pub mod hooks;
 pub mod policy;
 pub mod registry;
+pub mod scheduler;
+pub mod session_search;
 pub mod shell;
 pub mod types;
 pub mod web;
@@ -21,7 +23,12 @@ pub mod settings_tool;
 pub mod subagent;
 
 pub use apply_patch::ApplyPatchTool;
-pub use background::{get_task_manager, FinishedTask, ManageTaskTool, TaskManager};
+pub use background::{
+    get_task_manager, truncate_task_log_output, trim_utf8_tail, unified_task_snapshots,
+    FinishedTask, InputRequiredNotice, ManageTaskTool, OutputDelta, TaskManager, TaskSnapshot,
+};
+pub use scheduler::{get_schedule_manager, FiredSchedule, ScheduleJob, ScheduleManager, ScheduleTool};
+pub use session_search::SearchSessionsTool;
 pub use fs_tools::{EditTool, GlobTool, LsTool, ReadFileTool, ReadImageTool, WriteFileTool};
 pub use browser_tool::BrowserTool;
 pub use corex_browser::{
@@ -35,7 +42,9 @@ pub use mcp::{
 pub use memory_tool::SaveMemoryTool;
 pub use policy::needs_approval_even_in_yolo;
 pub use registry::ToolRegistry;
-pub use shell::{command_requires_sudo, extract_first_sudo_command, ShellTool};
+pub use shell::{
+    command_requires_sudo, extract_first_sudo_command, suggest_allow_always_patterns, ShellTool,
+};
 pub use types::{Tool, ToolContext, ToolOutput};
 pub use web::{WebFetchTool, WebSearchTool};
 pub use extra_tools::{

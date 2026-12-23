@@ -3,16 +3,7 @@ use ratatui::text::{Line, Span};
 
 use crate::theme::Theme;
 
-/// Converts a markdown string into beautifully styled, wrapped Ratatui Lines with support for:
-/// - Bold: `**text**` or `__text__`
-/// - Italic: `*text*` or `_text_`
-/// - Inline Code: `` `code` ``
-/// - Headers: `# `, `## `, `### `, `#### `
-/// - Bullet Lists: `- `, `* `, `+ ` -> `  • `
-/// - Ordered Lists: `1. `, `2. ` -> `  1. `
-/// - Code Blocks: ```` ```lang ... ``` ```` with borders and syntax coloring
-/// - Blockquotes: `> ` -> `  ▎ `
-/// - Horizontal Rules: `---`
+/// Renders markdown into styled, wrapped Ratatui lines.
 pub fn render_markdown(text: &str, theme: &Theme, max_width: usize) -> Vec<Line<'static>> {
     render_markdown_with_copy(text, theme, max_width, false)
 }

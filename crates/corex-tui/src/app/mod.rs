@@ -9,7 +9,7 @@ use crossterm::event::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use corex_core::client::{get_sudo_password, set_sudo_password, LlmClient, StreamEvent};
+use corex_core::client::{set_sudo_password, LlmClient, StreamEvent};
 use corex_core::config::Config;
 use corex_core::session::Session;
 use corex_core::types::{ContentPart, Message};
@@ -100,19 +100,24 @@ impl App {
             streaming_server_tool_calls: None,
 
             pending_confirmation: None,
+            pending_mcp_elicitations: std::collections::VecDeque::new(),
             user_dialog: UserDialogState::new(),
             rewind_dialog: Default::default(),
             model_dialog: ModelDialogState::new(),
             session_dialog: SessionDialogState::new(),
             tasks_dialog: Default::default(),
+            agents_dialog: Default::default(),
             settings_dialog: Default::default(),
             auth_dialog,
             sudo_dialog: SudoDialogState::new(),
+            retried_sudo_calls: std::collections::HashSet::new(),
             fleet_dialog: FleetDialogState::new(),
             fleet_session: None,
             normal_session_stash: None,
             cancel_token: None,
             in_flight_tool_calls: 0,
+            autonomous_turns: 0,
+            paused_by_turn_guard: false,
             response_prefix: None,
 
             scroll_offset: 0,
@@ -128,6 +133,7 @@ impl App {
             selection_lines: SelectionLines::default(),
             drag_point: None,
             copy_notice: None,
+            last_promoted_primary: None,
             copied_block: None,
             copy_headers: Default::default(),
             inside_tmux: std::env::var_os("TMUX").is_some(),
@@ -174,6 +180,7 @@ impl App {
             cached_render_width: 0,
             cached_session_id: String::new(),
             cached_logs_expanded: false,
+            cached_display_key: 0,
             message_clock: Default::default(),
             streaming_md_cache: Vec::new(),
             streaming_md_committed_lines: Vec::new(),
@@ -181,8 +188,16 @@ impl App {
             streaming_md_cache_len: 0,
             streaming_md_cache_width: 0,
             footer_model: None,
+            cached_context_tokens: None,
+            saved_mode: Default::default(),
             active_background_pids: std::collections::HashSet::new(),
             pending_task_wakeup: false,
+            deferred_wakeup_at: None,
+            session_lease: None,
+            is_resumed_session: false,
+            btw_rx: None,
+            btw_cancel: None,
+            last_btw_answer: None,
             retried_unexpected_stop: false,
             current_generation_id: 0,
             update_available: Arc::new(std::sync::Mutex::new(corex_core::update::check_cached_update(env!("CARGO_PKG_VERSION")))),
@@ -192,6 +207,7 @@ impl App {
             visible_line_widths: Vec::new(),
             balance_tx,
             balance_rx,
+            balance_gen: 0,
             is_checking_balance: false,
             pending_balance_msg_index: None,
             compact_rx: None,
@@ -205,12 +221,21 @@ impl App {
         };
         corex_fleet::register_fleet_tools(&mut app.tool_registry);
         crate::app::render::set_user_label(cfg.user_name.as_deref());
-        crate::app::render::set_edit_diff(cfg.edit_diff, cfg.edit_diff_lines);
+        crate::app::render::set_display_prefs(&cfg);
+        app.thinking_state.is_expanded = cfg.thinking_display == corex_core::ThinkingDisplayMode::Expanded;
         if let Some(raw) = cfg.user_color.as_deref() {
             match crate::theme::parse_hex_color(raw) {
                 Some(color) => app.theme.user_text = color,
                 None => app.session.add_message(Message::system(format!(
                     "user_color \"{raw}\" in settings.json is not a #rrggbb colour; your messages keep the default."
+                ))),
+            }
+        }
+        if let Some(raw) = cfg.user_name_color.as_deref() {
+            match crate::theme::parse_hex_color(raw) {
+                Some(color) => crate::app::render::set_user_label_color(Some(color)),
+                None => app.session.add_message(Message::system(format!(
+                    "user_name_color \"{raw}\" in settings.json is not a #rrggbb colour; the [user] label keeps the default."
                 ))),
             }
         }
@@ -257,6 +282,7 @@ impl App {
 
     /// Responds to terminal resize events by clearing the rendering caches.
     pub fn handle_resize(&mut self, _width: u16, _height: u16) {
+        self.clear_selection();
         self.cached_message_lines.clear();
         self.cached_message_line_offsets.clear();
         self.cached_render_width = 0;
@@ -282,6 +308,15 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => {
                 let down_time = self.mouse_down_time.take();
                 let down_pos = self.mouse_down_pos.take();
+                let moved = down_pos
+                    .is_some_and(|(dc, dr)| dc.abs_diff(mouse.column) > 1 || dr != mouse.row);
+                if moved {
+                    if let Some(point) = self.chat_point(mouse.column, mouse.row) {
+                        if let Some(selection) = self.selection.as_mut() {
+                            selection.cursor = point;
+                        }
+                    }
+                }
                 self.commit_selection_with_click(mouse.column, mouse.row, down_time, down_pos);
             }
             _ => {}
@@ -425,6 +460,22 @@ impl App {
         true
     }
 
+    /// When mouse capture is off, a native terminal drag fills Linux PRIMARY selection.
+    /// Pressing Ctrl+C promotes any fresh PRIMARY text to the system clipboard and triggers
+    /// a repaint so the terminal clears its selection highlight; pressing Ctrl+C again exits.
+    pub fn promote_terminal_selection(&mut self) -> bool {
+        let Some(primary) = clipboard::read_primary() else {
+            return false;
+        };
+        if primary.trim().is_empty() || self.last_promoted_primary.as_deref() == Some(primary.as_str()) {
+            return false;
+        }
+        self.last_promoted_primary = Some(primary.clone());
+        self.copy_to_clipboard(&primary);
+        self.pending_full_repaint = true;
+        true
+    }
+
     fn copy_to_clipboard(&mut self, text: &str) {
         match clipboard::copy(text) {
             Ok(clipboard::Route::Osc52) => {
@@ -517,7 +568,7 @@ impl App {
             self.copy_to_clipboard(&text);
         } else {
             clipboard::copy_primary(&text);
-            self.copy_notice = Some((Instant::now(), "Ctrl+C copies the selection"));
+            self.copy_to_clipboard(&text);
         }
     }
 
@@ -527,6 +578,23 @@ impl App {
         if self.drag_point.is_some() {
             self.clear_selection();
         }
+    }
+
+    /// Handles focus loss: inside tmux, dragging past the pane edge (e.g. onto the tmux status
+    /// bar at the bottom) can drop `MouseUp`, so commit any active non-empty selection instead of
+    /// discarding it silently.
+    pub fn on_focus_lost(&mut self) {
+        if self.inside_tmux && self.drag_point.is_some() {
+            if let Some(selection) = self.selection {
+                let text = self.selection_text();
+                self.clear_selection();
+                if !selection.is_empty() && !text.trim().is_empty() {
+                    self.copy_to_clipboard(&text);
+                }
+                return;
+            }
+        }
+        self.cancel_drag();
     }
 
     /// Drops the current selection and drag point.
@@ -555,7 +623,12 @@ impl App {
     fn selection_scroll_delta(&self, row: u16) -> Option<i32> {
         let rect = self.last_chat_rect?;
         if row <= rect.y {
-            return Some(-1);
+            let started_on_top_row = self
+                .selection
+                .is_some_and(|s| s.anchor.0 <= self.scroll_offset);
+            if !started_on_top_row {
+                return Some(-1);
+            }
         }
         if row >= rect.y.saturating_add(rect.height) {
             return Some(1);
@@ -593,15 +666,18 @@ impl App {
             if multi_line && crate::markdown::is_copy_header(line) {
                 continue;
             }
-            let from = if line_idx == start_line { start_col } else { 0 };
+            let is_wrapped_code = line.starts_with(crate::markdown::CODE_RAIL_WRAPPED);
+            let has_code_rail = is_wrapped_code || line.starts_with(crate::markdown::CODE_RAIL);
+            let raw_from = if line_idx == start_line { start_col } else { 0 };
+            let from = if has_code_rail && raw_from < 4 { 4 } else { raw_from };
             let to = if line_idx == end_line { end_col } else { u16::MAX };
             let (first_char, last_char) = char_range_for_display_columns(line, from, to);
             let piece: String = line.chars().skip(first_char).take(last_char.saturating_sub(first_char)).collect();
-            let (piece, wrapped) = strip_code_rail(&piece, from == 0);
+            let wrapped = is_wrapped_code && raw_from < 4;
             if line_idx > start_line && !wrapped && !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(piece);
+            out.push_str(&piece);
         }
         out
     }
@@ -816,15 +892,7 @@ impl App {
     }
 
     pub fn slash_popup_target_height(&self) -> f32 {
-        let is_modal_open = self.sudo_dialog.is_open
-            || self.model_dialog.is_open
-            || self.auth_dialog.is_open
-            || self.session_dialog.is_open
-            || self.tasks_dialog.is_open
-            || self.settings_dialog.is_open
-            || self.user_dialog.is_open;
-
-        if is_modal_open {
+        if self.dialog_has_focus() {
             return 0.0;
         }
 
@@ -920,6 +988,9 @@ impl App {
         }
         let text = std::mem::take(&mut self.steer_messages).join("\n\n");
         corex_core::reset_repeat_guard();
+        self.autonomous_turns = 0;
+        self.paused_by_turn_guard = false;
+        corex_tools::policy::clear_untrusted_taint();
         let message = self.user_message(text);
         self.session.add_message(message);
         true
@@ -933,6 +1004,34 @@ impl App {
         if let Some(token) = self.cancel_token.take() {
             token.cancel();
         }
+        if let Some(token) = self.btw_cancel.take() {
+            token.cancel();
+        }
+        self.btw_rx = None;
+        self.pending_task_wakeup = false;
+        self.deferred_wakeup_at = None;
+        while let Some(pending) = self.pending_mcp_elicitations.pop_front() {
+            let _ = pending.reply.send(corex_tools::mcp::McpElicitationResponse::cancel());
+        }
+        // Stop any active background shell tasks and subagents spawned by the cancelled turn so
+        // they don't keep running or emit delayed `[bg:PID] finished` notices after Esc.
+        if let Ok(mut mgr) = corex_tools::background::get_task_manager().lock() {
+            mgr.cancel_all_active();
+        }
+        if let Ok(mut sub_mgr) = corex_core::subagent::get_subagent_manager().lock() {
+            let active_ids: Vec<String> = sub_mgr
+                .list()
+                .into_iter()
+                .filter(|t| t.status.is_active())
+                .map(|t| t.id.clone())
+                .collect();
+            for id in active_ids {
+                sub_mgr.cancel(&id);
+                sub_mgr.acknowledge(&id);
+            }
+        }
+        self.active_background_pids.clear();
+
         self.current_generation_id = self.current_generation_id.wrapping_add(1);
         self.in_flight_tool_calls = 0;
         self.is_streaming = false;
@@ -1147,6 +1246,72 @@ impl App {
     }
 
     /// Changes the YOLO mode, keeping `always_allow_tools` in sync and clearing incompatible modes.
+    /// The permission mode on screen, as it is remembered per directory.
+    pub fn current_mode(&self) -> corex_core::config::ProjectMode {
+        corex_core::config::ProjectMode {
+            yolo_mode: self.yolo_mode,
+            accept_edits: self.accept_edits,
+            plan_mode: self.plan_mode,
+        }
+    }
+
+    /// Applies the mode this directory was left in and treats it as already saved.
+    pub fn restore_mode(&mut self, mode: corex_core::config::ProjectMode) {
+        self.set_yolo_mode(mode.yolo_mode);
+        self.plan_mode = mode.plan_mode && !mode.yolo_mode.is_active();
+        self.accept_edits = mode.accept_edits && !mode.yolo_mode.is_active() && !self.plan_mode;
+        self.saved_mode = self.current_mode();
+    }
+
+    /// Acquires an OS-backed exclusive lease for the active session, releasing any prior lease
+    /// first. Emits a non-fatal warning notice if another Corex instance already holds the session.
+    pub fn acquire_session_lease(&mut self) {
+        self.session_lease = None;
+        if cfg!(test) {
+            return;
+        }
+        match corex_core::SessionLease::acquire_for_session(&self.session) {
+            Ok(lease) => self.session_lease = Some(lease),
+            Err(err) => {
+                self.session.add_message(Message::system(format!(
+                    "Warning: {err}. Edits in this window may collide with the other Corex process."
+                )));
+                self.invalidate_message_cache();
+            }
+        }
+    }
+
+    /// Cancels in-flight ephemeral `/btw`, `/balance`, wakeups, and session-scoped (non-daemon)
+    /// schedules when resetting or switching conversations.
+    pub fn reset_transient_session_work(&mut self) {
+        if let Some(token) = self.btw_cancel.take() {
+            token.cancel();
+        }
+        self.btw_rx = None;
+        self.balance_gen = self.balance_gen.wrapping_add(1);
+        self.is_checking_balance = false;
+        self.pending_balance_msg_index = None;
+        self.pending_task_wakeup = false;
+        self.deferred_wakeup_at = None;
+        self.autonomous_turns = 0;
+        self.paused_by_turn_guard = false;
+        self.llm_client.clear_last_prompt();
+        if let Ok(mut sched) = corex_tools::scheduler::get_schedule_manager().lock() {
+            sched.cancel_non_daemon_jobs();
+        }
+    }
+
+    /// Writes the mode to this directory's state when a switch (Shift+Tab, `/yolo`, `/plan`,
+    /// the settings tool...) changed it, so closing and reopening here keeps it.
+    pub fn persist_mode_if_changed(&mut self) {
+        let now = self.current_mode();
+        if now == self.saved_mode {
+            return;
+        }
+        self.saved_mode = now;
+        let _ = now.save(&self.workspace_dir);
+    }
+
     pub fn set_yolo_mode(&mut self, mode: YoloMode) {
         self.yolo_mode = mode;
         self.always_allow_tools = mode.is_active();
@@ -1201,9 +1366,11 @@ impl App {
     /// A dialog has the keyboard, so the composer behind it shows no caret of its own.
     pub fn dialog_has_focus(&self) -> bool {
         self.sudo_dialog.is_open
+            || self.pending_confirmation.is_some()
             || self.model_dialog.is_open
             || self.session_dialog.is_open
             || self.tasks_dialog.is_open
+            || self.agents_dialog.is_open
             || self.settings_dialog.is_open
             || self.auth_dialog.is_open
             || self.user_dialog.is_open
@@ -1344,7 +1511,10 @@ impl App {
         }
         let moved = if is_fleet { None } else { loaded.existing_workspace().filter(|dir| self.enter_workspace(dir)) };
         let missing = !is_fleet && loaded.workspace_dir.is_some() && loaded.existing_workspace().is_none();
+        self.reset_transient_session_work();
         self.session = loaded;
+        self.is_resumed_session = true;
+        self.acquire_session_lease();
         self.cached_session_id.clear();
         self.invalidate_message_cache();
         self.clear_selection();
@@ -1480,11 +1650,7 @@ impl App {
 
     /// Whether a paste lands in the prompt (no dialog is asking for something else).
     fn composer_takes_paste(&self) -> bool {
-        !self.sudo_dialog.is_open
-            && !self.auth_dialog.is_open
-            && !self.user_dialog.is_open
-            && !(self.fleet_dialog.is_open && self.fleet_dialog.command_mode)
-            && self.pending_confirmation.is_none()
+        !self.dialog_has_focus() && !(self.fleet_dialog.is_open && self.fleet_dialog.command_mode)
     }
 
     /// Puts the clipboard image in the prompt as an `[Image #N]` tag; the pixels travel with the
@@ -1572,8 +1738,9 @@ impl App {
             self.auth_dialog.input_buffer.push_str(pasted.trim());
         } else if self.user_dialog.is_open {
             let cur = self.user_dialog.current;
-            if cur < self.user_dialog.questions.len() && !self.user_dialog.questions[cur].has_options {
+            if cur < self.user_dialog.questions.len() && self.user_dialog.current_needs_text() {
                 self.user_dialog.text_input[cur].push_str(&pasted);
+                self.user_dialog.validation_error = None;
             }
         } else if self.fleet_dialog.is_open && self.fleet_dialog.command_mode {
             if let Some(ref pty) = self.fleet_dialog.pty_session {
@@ -1581,7 +1748,7 @@ impl App {
             } else {
                 self.fleet_dialog.command_input.push_str(&pasted);
             }
-        } else if self.pending_confirmation.is_none() {
+        } else if !self.dialog_has_focus() {
             self.clamp_cursor();
             // Some terminals end pasted lines with a bare CR.
             let pasted = pasted.replace("\r\n", "\n").replace('\r', "\n");
@@ -1620,6 +1787,7 @@ impl App {
         self.thinking_state.is_streaming = true;
         self.is_streaming = true;
         self.pending_task_wakeup = false;
+        self.deferred_wakeup_at = None;
         let llm_cfg = self.llm_client.get_config();
         let compact_threshold = if llm_cfg.model.starts_with("local") {
             llm_cfg.effective_compact_threshold().min(24_000)
@@ -1643,7 +1811,11 @@ impl App {
         self.tool_starts.clear();
 
         let workspace_dir = self.workspace_dir.clone();
-        let has_sudo = get_sudo_password().is_some();
+        // Keep `messages[0]` invariant across mid-session sudo password prompts, session resumes,
+        // and UTC midnight rollovers so prefix KV caches (e.g. 150k+ tokens on DeepSeek) are never
+        // invalidated. `SUDO_RULE` is already unconditionally in the prompt, and `latest_reminder`
+        // carries the live local date per turn.
+        let session_date = self.session.created_at.format("%Y-%m-%d").to_string();
         let plan_mode = self.plan_mode;
         let extra_dirs = self.extra_dirs.clone();
         let fleet_open = self.fleet_dialog.is_open;
@@ -1676,10 +1848,7 @@ impl App {
             // the LLM payload so they never mutate Anthropic's hoisted system prompt.
             let is_preserved_system = m.role == "system"
                 && m.text_content().is_some_and(|c| {
-                    c.contains("<CONTEXT_SUMMARY>")
-                        || c.starts_with("TASK_DONE|")
-                        || c.starts_with("SUBAGENT_DONE|")
-                        || c.starts_with("USER_SHELL|")
+                    c.contains("<CONTEXT_SUMMARY>") || corex_core::is_runtime_notification(c)
                 });
             if m.role != "system" || is_preserved_system {
                 conversation_messages.push(m.clone());
@@ -1702,6 +1871,7 @@ impl App {
 
         let client = self.llm_client.clone();
         let recent_images = llm_cfg.recent_images;
+        let is_deepseek = llm_cfg.is_deepseek_endpoint() && !llm_cfg.local_llm_enabled;
         let images_dir = self.session.images_dir();
         tokio::spawn(async move {
             // Build the system prompt off the UI thread so periodic 60s cache refreshes never stall Enter.
@@ -1716,7 +1886,7 @@ impl App {
                     false
                 };
                 let prompt_builder = PromptBuilder::new(&workspace_dir)
-                    .with_sudo_password(has_sudo)
+                    .with_date(session_date)
                     .with_plan_mode(plan_mode)
                     .with_extra_dirs(&extra_dirs);
                 let prompt = if let Some((active, available)) = fleet_nodes {
@@ -1751,7 +1921,12 @@ impl App {
             messages.push(Message::system(system_prompt));
             messages.extend(conversation_messages);
 
-            corex_core::session_images::keep_recent_images(&mut messages, recent_images, images_dir.as_deref());
+            corex_core::session_images::keep_recent_images_for_provider(
+                &mut messages,
+                recent_images,
+                images_dir.as_deref(),
+                is_deepseek,
+            );
             match client.stream_chat(messages, Some(tools), cancel_token.clone()).await {
                 Ok(mut rx) => {
                     while let Some(evt) = rx.recv().await {
@@ -2024,18 +2199,6 @@ impl App {
     }
 }
 
-// Code rows carry a rail the reader should not paste; a wrapped row continues the previous line.
-fn strip_code_rail(piece: &str, from_line_start: bool) -> (&str, bool) {
-    if !from_line_start {
-        return (piece, false);
-    }
-    if let Some(rest) = piece.strip_prefix(crate::markdown::CODE_RAIL_WRAPPED) {
-        (rest, true)
-    } else {
-        (piece.strip_prefix(crate::markdown::CODE_RAIL).unwrap_or(piece), false)
-    }
-}
-
 /// Opens a URL in the user's default browser completely detached in the background.
 /// Never blocks the event loop, never inherits terminal stdio, never interferes with raw mode.
 impl App {
@@ -2070,6 +2233,7 @@ impl App {
                 .map(|t| t.to_string())
                 .unwrap_or_default();
             self.session.rewind_to_turn(turn);
+            self.reset_transient_session_work();
             self.invalidate_message_cache();
             self.clear_selection();
             self.input_buffer = text;
@@ -2174,10 +2338,20 @@ pub(crate) fn fim_context_window(content: &str, hole_idx: usize, window: usize) 
 #[cfg(test)]
 mod tests;
 
-fn is_log_toggle(text: &str) -> bool {
-    let text = text.trim_start_matches([' ', '│', '✓', '✕', '·']).trim();
-    let marker = text.starts_with("… (+") && text.to_lowercase().contains("ctrl+o");
+fn is_log_toggle(raw: &str) -> bool {
+    let indented = raw.starts_with("    ") || raw.trim_start().starts_with('│');
+    let text = raw.trim_start_matches([' ', '│', '✓', '✕', '·']).trim();
+    let lower = text.to_lowercase();
+    let marker = (text.starts_with("… (+") || (indented && lower.ends_with("· ctrl+o")))
+        && lower.contains("ctrl+o");
     let header = text.ends_with(" lines)")
-        && (text.starts_with("Output (") || text.starts_with("Command failed (") || text.starts_with("Exit code "));
-    marker || header
+        && (text.starts_with("Output (")
+            || text.starts_with("Command failed (")
+            || text.starts_with("Exit code "));
+    // A file row whose result rides inline (`  read src/lib.rs  ✓ 25 lines`) expands on click too.
+    let inline_row = ["read ", "write ", "edit ", "ls ", "glob ", "todos "]
+        .iter()
+        .any(|verb| raw.strip_prefix("  ").is_some_and(|r| r.starts_with(verb)))
+        && raw.contains("  ✓ ");
+    marker || header || inline_row
 }

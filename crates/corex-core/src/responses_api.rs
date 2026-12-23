@@ -97,9 +97,7 @@ pub fn build_responses_request(
                 if let Some(text) = msg.text_content() {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
-                        if trimmed.starts_with("TASK_DONE|")
-                            || trimmed.starts_with("SUBAGENT_DONE|")
-                            || trimmed.starts_with("USER_SHELL|")
+                        if crate::is_runtime_notification(trimmed)
                             || trimmed.contains("<CONTEXT_SUMMARY>")
                         {
                             input.push(json!({

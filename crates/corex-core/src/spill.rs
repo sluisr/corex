@@ -69,22 +69,21 @@ fn prepared_dir() -> Option<PathBuf> {
     .clone()
 }
 
-/// Saves `text` to a new private file and returns its path.
 pub fn spill_text(label: &str, text: &str) -> Option<PathBuf> {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    use sha2::{Digest, Sha256};
     let dir = prepared_dir()?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let label: String = label
+    let digest = Sha256::digest(text.as_bytes());
+    let hash_hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let safe_label: String = label
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .take(40)
         .collect();
-    let path = dir.join(format!("{}-{}-{}-{}.txt", ts, std::process::id(), n, label));
-    crate::write_private(&path, text).ok()?;
+    let safe_label = if safe_label.is_empty() { "output" } else { safe_label.as_str() };
+    let path = dir.join(format!("{}-{}.txt", safe_label, hash_hex));
+    if !path.is_file() {
+        crate::write_private_atomic(&path, text).ok()?;
+    }
     Some(path)
 }
 
@@ -152,6 +151,11 @@ mod tests {
             .expect("a path in the note");
         assert!(is_spill_path(Path::new(path)));
         assert_eq!(std::fs::read_to_string(path).unwrap(), full);
+
+        // Content-addressed spilling is deterministic across turns so KV cache prefixes stay stable.
+        let out_again = spill_large_output("grep_search", full.clone());
+        assert_eq!(out, out_again);
+
         let _ = std::fs::remove_file(path);
     }
 

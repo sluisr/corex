@@ -48,7 +48,7 @@ pub(super) fn sudo_key(app: &mut App, key: KeyEvent, event_tx: &EventTx) -> Flow
         KeyCode::Backspace => {
             app.sudo_dialog.password_input.pop();
         }
-        KeyCode::Char(c) => {
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => {
             app.sudo_dialog.password_input.push(c);
         }
         KeyCode::Enter => {
@@ -95,7 +95,7 @@ pub(super) fn auth_key(app: &mut App, key: KeyEvent) -> Flow {
         KeyCode::Backspace => {
             app.auth_dialog.input_buffer.pop();
         }
-        KeyCode::Char(c) => {
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => {
             app.auth_dialog.input_buffer.push(c);
         }
         KeyCode::Enter => {
@@ -192,6 +192,39 @@ pub(super) fn tasks_key(app: &mut App, key: KeyEvent) -> Flow {
     Flow::Handled
 }
 
+pub(super) fn agents_key(app: &mut App, key: KeyEvent) -> Flow {
+    use crate::agents_dialog::{agent_list, format_agent_details, AgentsAction};
+    if !app.agents_dialog.is_open {
+        return Flow::Pass;
+    }
+    if is_ctrl_c(&key) {
+        app.agents_dialog.close();
+        app.last_ctrl_c_press = Some(Instant::now());
+        return Flow::Handled;
+    }
+    let mgr = corex_core::subagent::get_subagent_manager();
+    let list = agent_list(&mgr.lock().unwrap_or_else(|e| e.into_inner()), app.agents_dialog.active_only);
+    match app.agents_dialog.handle_key(key.code, &list) {
+        AgentsAction::None => {}
+        AgentsAction::Close => app.agents_dialog.close(),
+        AgentsAction::Details(id) => {
+            let details = mgr.lock().unwrap_or_else(|e| e.into_inner()).get_task(&id).map(format_agent_details);
+            app.agents_dialog.close();
+            app.session.add_message(Message::system(details.unwrap_or_else(|| format!("Subagent {id} not found."))));
+            app.scroll_to_bottom();
+        }
+        AgentsAction::Cancel(id) => {
+            let cancelled = mgr.lock().unwrap_or_else(|e| e.into_inner()).cancel(&id);
+            app.agents_dialog.notice = Some(if cancelled { format!("cancelled {id}") } else { format!("{id} already finished") });
+        }
+        AgentsAction::Send(id, text) => {
+            let sent = mgr.lock().unwrap_or_else(|e| e.into_inner()).send_message(&id, "user", text);
+            app.agents_dialog.notice = Some(if sent { format!("queued message for {id}") } else { format!("{id} not found") });
+        }
+    }
+    Flow::Handled
+}
+
 pub(super) fn settings_key(app: &mut App, key: KeyEvent) -> Flow {
     use crate::settings_dialog::{apply, label, value, SettingsAction};
     if !app.settings_dialog.is_open {
@@ -210,8 +243,16 @@ pub(super) fn settings_key(app: &mut App, key: KeyEvent) -> Flow {
             apply(&mut cfg, setting, forward);
             let shown = value(&cfg, setting);
             app.wheel_acceleration = cfg.wheel_acceleration;
-            crate::app::render::set_edit_diff(cfg.edit_diff, cfg.edit_diff_lines);
-            app.cached_logs_expanded = !app.logs_expanded; // redraw the cached messages
+            crate::app::render::set_display_prefs(&cfg);
+            if matches!(
+                setting,
+                crate::settings_dialog::Setting::ThinkingDisplay
+                    | crate::settings_dialog::Setting::ViewPreset
+            ) {
+                app.thinking_state.is_expanded =
+                    cfg.thinking_display == corex_core::ThinkingDisplayMode::Expanded;
+            }
+            app.invalidate_message_cache();
             app.llm_client.update_config(cfg.clone());
             let ws = app.workspace_dir.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -352,9 +393,12 @@ pub(super) fn confirmation_key(app: &mut App, key: KeyEvent, event_tx: &EventTx)
 
     if is_ctrl_o {
         pending.diff_expanded = !pending.diff_expanded;
-        app.logs_expanded = pending.diff_expanded;
-        app.invalidate_message_cache();
-        app.auto_scroll = true;
+        return Flow::Handled;
+    }
+
+    if is_ctrl_c(&key) {
+        app.last_ctrl_c_press = Some(Instant::now());
+        deny_current_call(app, event_tx);
         return Flow::Handled;
     }
 
@@ -380,11 +424,11 @@ pub(super) fn confirmation_key(app: &mut App, key: KeyEvent, event_tx: &EventTx)
     }
 
     match key.code {
-        KeyCode::Up => {
+        KeyCode::Up | KeyCode::Char('k') if !is_ctrl => {
             pending.selected_option = pending.selected_option.saturating_sub(1);
             return Flow::Handled;
         }
-        KeyCode::Down => {
+        KeyCode::Down | KeyCode::Char('j') if !is_ctrl => {
             pending.selected_option = (pending.selected_option + 1).min(4);
             return Flow::Handled;
         }
@@ -420,7 +464,14 @@ pub(super) fn confirmation_key(app: &mut App, key: KeyEvent, event_tx: &EventTx)
         run_approved(app, only_first, event_tx);
         return Flow::Handled;
     }
-    Flow::Pass
+
+    // Allow chat scrolling and global Ctrl shortcuts (Ctrl+T, Ctrl+L) to pass through while
+    // blocking stray printable keys from typing into the hidden composer buffer.
+    if is_ctrl || matches!(key.code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End) {
+        Flow::Pass
+    } else {
+        Flow::Handled
+    }
 }
 
 /// [w] then Enter: denies every call left in the batch, passing the user's instruction on.
@@ -659,26 +710,39 @@ pub(super) fn ask_user_key(app: &mut App, key: KeyEvent, event_tx: &EventTx) -> 
             app.user_dialog.cancelled = true;
             finish_ask_user(app, event_tx.clone());
         }
+        KeyCode::BackTab => {
+            if cur > 0 {
+                app.user_dialog.current -= 1;
+                app.user_dialog.validation_error = None;
+            }
+        }
+        KeyCode::Left if !app.user_dialog.current_needs_text() => {
+            if cur > 0 {
+                app.user_dialog.current -= 1;
+                app.user_dialog.validation_error = None;
+            }
+        }
         KeyCode::Up => {
             if let Some(q) = app.user_dialog.current_question() {
                 if q.has_options && app.user_dialog.selected[cur] > 0 {
                     app.user_dialog.selected[cur] -= 1;
+                    app.user_dialog.validation_error = None;
                 }
             }
         }
         KeyCode::Down => {
+            let max = app.user_dialog.option_count(cur).saturating_sub(1);
             if let Some(q) = app.user_dialog.current_question() {
-                if q.has_options {
-                    let max = q.options.len();
-                    if app.user_dialog.selected[cur] < max {
-                        app.user_dialog.selected[cur] += 1;
-                    }
+                if q.has_options && app.user_dialog.selected[cur] < max {
+                    app.user_dialog.selected[cur] += 1;
+                    app.user_dialog.validation_error = None;
                 }
             }
         }
         KeyCode::Backspace => {
             if app.user_dialog.current_needs_text() {
                 app.user_dialog.text_input[cur].pop();
+                app.user_dialog.validation_error = None;
             }
         }
         KeyCode::PageUp => app.scroll_chat(-10),
@@ -686,20 +750,43 @@ pub(super) fn ask_user_key(app: &mut App, key: KeyEvent, event_tx: &EventTx) -> 
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => {
             if app.user_dialog.current_needs_text() {
                 app.user_dialog.text_input[cur].push(c);
-            } else if let Some(q) = app.user_dialog.current_question() {
+                app.user_dialog.validation_error = None;
+            } else if let Some(q) = app.user_dialog.current_question().cloned() {
+                let total = q.options.len() + usize::from(q.allow_custom);
                 let digit = c.to_digit(10).filter(|d| *d >= 1).map(|d| (d - 1) as usize);
                 match digit {
-                    Some(idx) if idx <= q.options.len() => app.user_dialog.selected[cur] = idx,
+                    Some(idx) if idx < total => {
+                        app.user_dialog.selected[cur] = idx;
+                        app.user_dialog.validation_error = None;
+                    }
                     Some(_) => {}
-                    None => {
+                    None if !q.allow_custom && q.options.len() == 2 => {
+                        match c.to_ascii_lowercase() {
+                            'y' => {
+                                app.user_dialog.selected[cur] = 0;
+                                app.user_dialog.validation_error = None;
+                            }
+                            'n' => {
+                                app.user_dialog.selected[cur] = 1;
+                                app.user_dialog.validation_error = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    None if q.allow_custom => {
                         app.user_dialog.selected[cur] = q.options.len();
                         app.user_dialog.text_input[cur].push(c);
+                        app.user_dialog.validation_error = None;
                     }
+                    None => {}
                 }
             }
         }
         KeyCode::Enter => {
             if app.user_dialog.on_custom_row(cur) && app.user_dialog.text_input[cur].trim().is_empty() {
+                return Flow::Handled;
+            }
+            if !app.user_dialog.validate_current() {
                 return Flow::Handled;
             }
             if cur + 1 < app.user_dialog.questions.len() {

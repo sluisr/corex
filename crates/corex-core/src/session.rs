@@ -197,7 +197,7 @@ impl Session {
             .filter(|(_, m)| m.role == "user" && !crate::is_tool_image_message(m))
             .filter(|(_, m)| {
                 m.display_text()
-                    .is_none_or(|t| !t.starts_with("TASK_DONE|") && !t.starts_with("SUBAGENT_DONE|"))
+                    .is_none_or(|t| !crate::is_runtime_notification(&t))
             })
             .map(|(i, _)| i)
             .collect()
@@ -273,7 +273,13 @@ impl Session {
         None
     }
 
-    pub fn add_message(&mut self, message: Message) {
+    pub fn add_message(&mut self, mut message: Message) {
+        if crate::deepseek_reminder::is_real_user_message(&message) {
+            crate::deepseek_reminder::stamp_message_date(
+                &mut message,
+                chrono::Local::now().date_naive(),
+            );
+        }
         if self.messages.is_empty() && message.role == "user" {
             if let Some(text) = message.display_text() {
                 let trimmed = text.trim();
@@ -605,6 +611,181 @@ impl Session {
         Self::list_normal(workspace_filter)
     }
 
+    pub fn search_sessions_in_dir(
+        dir: &Path,
+        query: &str,
+        workspace_filter: Option<&str>,
+        limit: usize,
+    ) -> Vec<SessionSearchHit> {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if terms.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+
+        let mut scored_hits: Vec<(usize, SessionSearchHit)> = Vec::new();
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") || !path.is_file() {
+                continue;
+            }
+            // Fast workspace filter via cached summary index before reading full session JSON.
+            if let Some(wanted) = workspace_filter {
+                if let Some(summary) = Self::read_summary(&path) {
+                    if summary.workspace_dir.as_deref().is_some_and(|actual| actual != wanted) {
+                        continue;
+                    }
+                }
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(session) = serde_json::from_str::<Session>(&raw) else {
+                continue;
+            };
+            let other_workspace = workspace_filter
+                .zip(session.workspace_dir.as_deref())
+                .is_some_and(|(wanted, actual)| wanted != actual);
+            if other_workspace {
+                continue;
+            }
+
+            let mut matched_terms = vec![false; terms.len()];
+            let mut match_count = 0usize;
+            let mut rank_score = 0usize;
+            let mut best_msg_score = 0usize;
+            let mut best_snippet = String::new();
+            let mut best_role = "session".to_string();
+
+            let title_lower = session.title.to_lowercase();
+            for (idx, term) in terms.iter().enumerate() {
+                let c = title_lower.matches(term.as_str()).count();
+                if c > 0 {
+                    matched_terms[idx] = true;
+                    match_count += c;
+                    rank_score += c.min(5) * 6;
+                }
+            }
+
+            if let Some(tag) = session.tag.as_deref() {
+                let tag_lower = tag.to_lowercase();
+                for (idx, term) in terms.iter().enumerate() {
+                    let c = tag_lower.matches(term.as_str()).count();
+                    if c > 0 {
+                        matched_terms[idx] = true;
+                        match_count += c;
+                        rank_score += c.min(3) * 4;
+                    }
+                }
+            }
+
+            // Search display_messages() (covers full history after compaction as well as uncompacted sessions).
+            for msg in session.display_messages() {
+                let mut combined = msg.display_text().map(|c| c.into_owned()).unwrap_or_default();
+                if let Some(calls) = msg.tool_calls.as_deref() {
+                    for call in calls {
+                        if !combined.is_empty() {
+                            combined.push(' ');
+                        }
+                        combined.push_str(&call.function.name);
+                        combined.push(' ');
+                        combined.push_str(&call.function.arguments);
+                    }
+                }
+                if combined.is_empty() {
+                    continue;
+                }
+                let lower = combined.to_lowercase();
+                let mut msg_hits = 0usize;
+                let mut msg_distinct = 0usize;
+                let mut first_matched_term: Option<&str> = None;
+                for (idx, term) in terms.iter().enumerate() {
+                    let c = lower.matches(term.as_str()).count();
+                    if c > 0 {
+                        matched_terms[idx] = true;
+                        msg_hits += c;
+                        msg_distinct += 1;
+                        if first_matched_term.is_none() {
+                            first_matched_term = Some(term.as_str());
+                        }
+                    }
+                }
+                if msg_hits > 0 {
+                    match_count += msg_hits;
+                    let msg_score = msg_distinct * 10 + msg_hits.min(10);
+                    rank_score += msg_hits.min(10);
+                    if msg_score > best_msg_score {
+                        best_msg_score = msg_score;
+                        best_role = msg.role.clone();
+                        best_snippet = extract_match_snippet(
+                            &combined,
+                            first_matched_term.unwrap_or(&terms[0]),
+                            180,
+                        );
+                    }
+                }
+            }
+
+            // Require EVERY query term to appear in the actual session metadata/messages (not raw JSON keys).
+            if !matched_terms.iter().all(|&seen| seen) || match_count == 0 {
+                continue;
+            }
+            if best_snippet.is_empty() {
+                best_snippet = crate::types::truncate_ellipsis(&session.title, 180);
+            }
+
+            scored_hits.push((
+                rank_score,
+                SessionSearchHit {
+                    session_id: session.id,
+                    title: session.title,
+                    tag: session.tag,
+                    updated_at: session.updated_at,
+                    workspace_dir: session.workspace_dir,
+                    role: best_role,
+                    snippet: best_snippet,
+                    match_count,
+                },
+            ));
+        }
+
+        scored_hits.sort_by(|(score_a, a), (score_b, b)| {
+            score_b
+                .cmp(score_a)
+                .then_with(|| b.match_count.cmp(&a.match_count))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        scored_hits.truncate(limit);
+        scored_hits.into_iter().map(|(_, hit)| hit).collect()
+    }
+
+    pub fn search_sessions(
+        query: &str,
+        workspace_filter: Option<&str>,
+        limit: usize,
+    ) -> Vec<SessionSearchHit> {
+        let mut hits = Self::search_sessions_in_dir(&Self::sessions_dir(), query, workspace_filter, limit);
+        let fleet_hits = Self::search_sessions_in_dir(&Self::fleet_sessions_dir(), query, workspace_filter, limit);
+        for h in fleet_hits {
+            if !hits.iter().any(|existing| existing.session_id == h.session_id) {
+                hits.push(h);
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.match_count
+                .cmp(&a.match_count)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        hits.truncate(limit);
+        hits
+    }
+
     pub fn format_relative_time(dt: DateTime<Utc>) -> String {
         let now = Utc::now();
         let duration = now.signed_duration_since(dt);
@@ -623,6 +804,187 @@ impl Session {
             format!("{}d ago", days)
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LeaseFile {
+    pid: u32,
+    acquired_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHeldError {
+    pub session_id: String,
+    pub holder_pid: u32,
+}
+
+impl std::fmt::Display for SessionHeldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Session '{}' is currently open in another Corex process (PID {}).",
+            self.session_id, self.holder_pid
+        )
+    }
+}
+
+impl std::error::Error for SessionHeldError {}
+
+fn active_in_process_leases() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(Default::default)
+}
+
+#[derive(Debug)]
+pub struct SessionLease {
+    path: PathBuf,
+    _file: fs::File,
+}
+
+impl SessionLease {
+    pub fn acquire(session_id: &str) -> std::result::Result<Self, SessionHeldError> {
+        Self::acquire_in_dir(&Session::sessions_dir(), session_id)
+    }
+
+    pub fn acquire_for_session(session: &Session) -> std::result::Result<Self, SessionHeldError> {
+        Self::acquire_in_dir(&session.target_dir(), &session.id)
+    }
+
+    pub fn acquire_in_dir(dir: &Path, session_id: &str) -> std::result::Result<Self, SessionHeldError> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let _ = crate::secure_fs::ensure_private_dir(dir);
+        let safe_id: String = session_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if safe_id.is_empty() {
+            return Err(SessionHeldError {
+                session_id: session_id.to_string(),
+                holder_pid: 0,
+            });
+        }
+        let path = dir.join(format!("{}.lock", safe_id));
+        let my_pid = std::process::id();
+
+        // Guard against double-acquiring the same session within the same process (OS flock is
+        // per-open-file-description on Unix and can also allow same-process re-entry on some setups).
+        {
+            let active = active_in_process_leases()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active.contains(&path) {
+                return Err(SessionHeldError {
+                    session_id: session_id.to_string(),
+                    holder_pid: my_pid,
+                });
+            }
+        }
+
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path).map_err(|_| SessionHeldError {
+            session_id: session_id.to_string(),
+            holder_pid: 0,
+        })?;
+
+        if file.try_lock().is_err() {
+            let mut raw = String::new();
+            let _ = file.read_to_string(&mut raw);
+            let holder_pid = serde_json::from_str::<LeaseFile>(&raw)
+                .map(|l| l.pid)
+                .unwrap_or(0);
+            return Err(SessionHeldError {
+                session_id: session_id.to_string(),
+                holder_pid,
+            });
+        }
+
+        let payload = LeaseFile {
+            pid: my_pid,
+            acquired_at: Utc::now().timestamp(),
+        };
+        if let Ok(json) = serde_json::to_string(&payload) {
+            let _ = file.set_len(0);
+            let _ = file.seek(SeekFrom::Start(0));
+            let _ = file.write_all(json.as_bytes());
+            let _ = file.flush();
+        }
+
+        active_in_process_leases()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.clone());
+
+        Ok(Self { path, _file: file })
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        active_in_process_leases()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.path);
+        // Keep the lockfile path stable while the OS releases the flock on `_file` drop so we
+        // never unlink an inode that another waiter just locked.
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub title: String,
+    pub tag: Option<String>,
+    pub updated_at: DateTime<Utc>,
+    pub workspace_dir: Option<String>,
+    pub role: String,
+    pub snippet: String,
+    pub match_count: usize,
+}
+
+fn extract_match_snippet(text: &str, term_lower: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let term_chars: Vec<char> = term_lower.chars().collect();
+    // Locate first case-insensitive match in character coordinates (Unicode-safe even when
+    // to_lowercase() changes byte lengths, e.g. 'İ').
+    let mut match_char_idx = 0usize;
+    if !term_chars.is_empty() {
+        let lower_chars: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase()).collect();
+        // Map lowercase index back conservatively; fast path when 1:1 char casing holds.
+        if lower_chars.len() == chars.len() {
+            if let Some(pos) = lower_chars
+                .windows(term_chars.len())
+                .position(|w| w == term_chars.as_slice())
+            {
+                match_char_idx = pos;
+            }
+        } else {
+            let lower = text.to_lowercase();
+            if let Some(byte_pos) = lower.find(term_lower) {
+                let approx_chars = lower[..byte_pos].chars().count();
+                match_char_idx = approx_chars.min(chars.len().saturating_sub(1));
+            }
+        }
+    }
+    let start = match_char_idx.saturating_sub(max_chars / 3);
+    let end = (start + max_chars).min(chars.len());
+    let slice: String = chars[start..end]
+        .iter()
+        .map(|&c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < chars.len() { "…" } else { "" };
+    format!("{}{}{}", prefix, slice.trim(), suffix)
 }
 
 #[cfg(test)]
@@ -838,6 +1200,52 @@ mod history_tests {
         let back = Session::read_file(&file).unwrap();
         let Some(MessageContent::Parts(parts)) = &back.messages[0].content else { panic!("parts expected") };
         assert_eq!(parts[1].image_url.as_ref().map(|i| i.url.as_str()), Some(png));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_lease_rejects_double_acquire_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!("corex_lease_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = "lease-regression-id";
+        let lease1 = SessionLease::acquire_in_dir(&dir, id).expect("first lease must succeed");
+        assert!(
+            SessionLease::acquire_in_dir(&dir, id).is_err(),
+            "second concurrent lease on the same session must fail"
+        );
+        drop(lease1);
+        let lease2 = SessionLease::acquire_in_dir(&dir, id).expect("re-acquire after drop must succeed");
+        drop(lease2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_sessions_enforces_true_and_unicode_case_and_ignores_json_keys() {
+        let dir = std::env::temp_dir().join(format!("corex_search_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s1 = Session::new();
+        s1.title = "Café deployment".to_string();
+        s1.add_message(Message::user("Investigar error en CAFÉ espresso"));
+        s1.save_in(&dir).unwrap();
+
+        let mut s2 = Session::new();
+        s2.title = "Only alpha".to_string();
+        s2.add_message(Message::user("alpha without the second term"));
+        s2.save_in(&dir).unwrap();
+
+        // Must not match JSON metadata field names like `total_tokens`.
+        let meta_hits = Session::search_sessions_in_dir(&dir, "total_tokens", None, 10);
+        assert!(meta_hits.is_empty(), "search must not match raw JSON schema keys: {meta_hits:?}");
+
+        // Unicode case-insensitive multi-term AND match.
+        let hits = Session::search_sessions_in_dir(&dir, "café ESPRESSO", None, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, s1.id);
+
+        // Missing second term must yield zero results.
+        let miss = Session::search_sessions_in_dir(&dir, "alpha nonexistentterm", None, 10);
+        assert!(miss.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

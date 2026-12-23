@@ -82,6 +82,10 @@ struct Cli {
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     local: Option<bool>,
 
+    /// Disable local LLM assistant (equivalent to --local=false)
+    #[arg(long = "no-local", conflicts_with = "local")]
+    no_local: bool,
+
     /// Custom Local LLM URL (default: http://127.0.0.1:8080/v1)
     #[arg(long)]
     local_url: Option<String>,
@@ -121,6 +125,10 @@ struct Cli {
     /// Maximum agentic tool-call turns in headless mode (-p) (default: 35)
     #[arg(long = "max-turns", default_value_t = 35)]
     max_turns: usize,
+
+    /// Check current DeepSeek API account balance and exit
+    #[arg(long)]
+    balance: bool,
 }
 
 pub async fn run() -> Result<()> {
@@ -160,6 +168,8 @@ pub async fn run() -> Result<()> {
                     "DeepSeek-V4.1-Flash"
                 } else if s.model == "deepseek-v4.1-flash-1017" {
                     "DeepSeek-V4.1-Flash-1017"
+                } else if s.model == "deepseek-v4.1-flash-1214" {
+                    "DeepSeek-V4.1-Flash-1214"
                 } else if s.model == "deepseek-v4-pro" || s.model == "deepseek-pro" || s.model == "deepseek-reasoner" {
                     "DeepSeek-V4-Pro"
                 } else if s.model == "deepseek-v4-flash-vision-exp" {
@@ -297,10 +307,15 @@ pub async fn run() -> Result<()> {
     if let Some(k) = cli.api_key {
         config.api_key = k;
     }
-    if let Some(loc_en) = cli.local {
+    if cli.no_local {
+        config.local_llm_enabled = false;
+    } else if let Some(loc_en) = cli.local {
         config.local_llm_enabled = loc_en;
     }
     if let Some(loc_url) = cli.local_url {
+        if let Err(e) = corex_core::validate_local_llm_url(&loc_url) {
+            anyhow::bail!("{}", e);
+        }
         config.local_llm_url = loc_url;
     }
     if let Some(loc_m) = cli.local_model {
@@ -338,6 +353,21 @@ pub async fn run() -> Result<()> {
     }
 
     let llm_client = LlmClient::new(config.clone());
+    if cli.balance {
+        let bal = llm_client.check_balance().await?;
+        if cli.output_format != OutputFormat::Text {
+            println!("{}", serde_json::to_string(&bal)?);
+        } else {
+            println!("DeepSeek API Balance (available={}):", bal.is_available);
+            for info in &bal.balance_infos {
+                println!(
+                    "  {}: total={} (topped_up={}, granted={})",
+                    info.currency, info.total_balance, info.topped_up_balance, info.granted_balance
+                );
+            }
+        }
+        return Ok(());
+    }
     corex_tools::subagent::set_subagent_llm_client(std::sync::Arc::new(llm_client.clone()));
 
     let make_session = |resumed: Option<Session>| -> Session {
@@ -419,14 +449,24 @@ pub async fn run() -> Result<()> {
 
     let mut app = App::new(llm_client, workspace_dir.clone(), config.yolo_mode.is_active());
     app.set_yolo_mode(config.yolo_mode);
+    // Each directory remembers its permission mode; -y / --yolo-all given now win for this run
+    // and are not saved until the mode is switched.
+    if !cli.yolo && !cli.yolo_all {
+        if let Some(mode) = corex_core::config::ProjectMode::load(&workspace_dir) {
+            app.restore_mode(mode);
+        }
+    }
+    app.saved_mode = app.current_mode();
     app.start_mcp_background_load();
     if cli.fleet {
         app.enter_fleet_mode();
         app.fleet_dialog.open_async(&workspace_dir).await;
     }
     if let Some(loaded) = resumed_session {
+        app.is_resumed_session = true;
         app.session = loaded;
     }
+    app.acquire_session_lease();
 
     run_tui(app).await?;
     Ok(())
@@ -484,8 +524,8 @@ fn check_misclicked_cli_command(query: &[String]) -> Option<String> {
             ("version", "cx --version"),
             ("stats", "/stats inside cx"),
             ("context", "/context inside cx"),
-            ("balance", "/balance inside cx"),
-            ("wallet", "/wallet inside cx"),
+            ("balance", "cx --balance (or /balance inside cx)"),
+            ("wallet", "cx --balance (or /wallet inside cx)"),
             ("config", "/settings inside cx"),
             ("settings", "/settings inside cx"),
             ("key", "/key inside cx"),
@@ -545,7 +585,16 @@ fn cli_edit_distance(a: &str, b: &str) -> usize {
 /// Puts the ask_user questions to whoever is on stdin and returns their answers. With nobody to
 /// answer (stdin closed), says so plainly so the model goes on with a stated assumption instead
 /// of waiting for a reply that never comes in a one-shot run.
-fn ask_user_on_stdin(args: &serde_json::Value) -> String {
+fn ask_user_on_stdin(args: &serde_json::Value, structured: bool) -> String {
+    use std::io::IsTerminal;
+    let non_interactive = || {
+        "No user is available to answer (non-interactive run with no input). Do not wait for a reply: \
+         choose the most reasonable option, say which one you assumed, and continue."
+            .to_string()
+    };
+    if structured || !std::io::stdin().is_terminal() {
+        return non_interactive();
+    }
     let questions: Vec<(String, Vec<String>)> = match args.get("questions").and_then(|q| q.as_array()) {
         Some(list) => list
             .iter()
@@ -627,6 +676,145 @@ fn combine_prompt_with_stdin(
     }
 }
 
+fn prompt_mcp_elicitation_on_stdin(
+    req: &corex_tools::mcp::McpElicitationRequest,
+) -> corex_tools::mcp::McpElicitationResponse {
+    use corex_tools::mcp::McpElicitationResponse;
+    use std::io::Write;
+
+    let clean_server = corex_core::sanitize_for_terminal(&req.server_name);
+    let clean_message = corex_core::sanitize_for_terminal(&req.message);
+    eprintln!("\n[MCP · {}] {}", clean_server, clean_message);
+    if let Some(url) = req
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| {
+            let lc = u.to_ascii_lowercase();
+            lc.starts_with("https://") || lc.starts_with("http://")
+        })
+    {
+        eprintln!("  URL: {}", corex_core::sanitize_for_terminal(url));
+    }
+
+    let props = req
+        .requested_schema
+        .as_ref()
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.as_object())
+        .filter(|p| !p.is_empty());
+
+    let Some(props) = props else {
+        eprint!("Accept? [y/N/c(ancel)]: ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(n) if n > 0 => {}
+            _ => return McpElicitationResponse::cancel(),
+        }
+        return match line.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" | "s" | "si" | "sí" => McpElicitationResponse::accept(None),
+            "c" | "cancel" => McpElicitationResponse::cancel(),
+            _ => McpElicitationResponse::decline(),
+        };
+    };
+
+    let required_keys: std::collections::HashSet<&str> = req
+        .requested_schema
+        .as_ref()
+        .and_then(|s| s.get("required"))
+        .and_then(|r| r.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    let mut content = serde_json::Map::new();
+    for (key, schema) in props {
+        let field_type = schema.get("type").and_then(|v| v.as_str()).unwrap_or("string");
+        let is_required = required_keys.contains(key.as_str());
+        let clean_key = corex_core::sanitize_for_terminal(key);
+        let desc = schema
+            .get("description")
+            .or_else(|| schema.get("title"))
+            .and_then(|v| v.as_str())
+            .map(corex_core::sanitize_for_terminal)
+            .unwrap_or_default();
+        let enum_vals: Option<Vec<String>> = schema
+            .get("enum")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+
+        let parsed_value = loop {
+            if let Some(ref vals) = enum_vals {
+                let display_vals: Vec<String> = vals
+                    .iter()
+                    .map(|v| corex_core::sanitize_for_terminal(v))
+                    .collect();
+                if desc.is_empty() {
+                    eprint!("  {clean_key} [{}]: ", display_vals.join(" / "));
+                } else {
+                    eprint!("  {clean_key} ({desc}) [{}]: ", display_vals.join(" / "));
+                }
+            } else if desc.is_empty() {
+                eprint!("  {clean_key} ({field_type}): ");
+            } else {
+                eprint!("  {clean_key} ({field_type} — {desc}): ");
+            }
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            match std::io::stdin().read_line(&mut line) {
+                Ok(n) if n > 0 => {}
+                _ => return McpElicitationResponse::cancel(),
+            }
+            let raw = line.trim().to_string();
+            if raw.eq_ignore_ascii_case("cancel") {
+                return McpElicitationResponse::cancel();
+            }
+            if is_required && raw.is_empty() {
+                eprintln!("  '{clean_key}' is required (or type 'cancel' to abort).");
+                continue;
+            }
+            if let Some(ref vals) = enum_vals {
+                if let Some(matched) = vals.iter().find(|v| v.eq_ignore_ascii_case(&raw)) {
+                    break serde_json::Value::String(matched.clone());
+                }
+                eprintln!("  Invalid choice. Expected one of: {}", vals.join(", "));
+                continue;
+            }
+            match field_type {
+                "boolean" => {
+                    let lower = raw.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "y" | "yes" | "true" | "1" | "s" | "si" | "sí") {
+                        break serde_json::Value::Bool(true);
+                    } else if matches!(lower.as_str(), "n" | "no" | "false" | "0") {
+                        break serde_json::Value::Bool(false);
+                    }
+                    eprintln!("  Expected yes/no or true/false.");
+                }
+                "integer" => match raw.parse::<i64>() {
+                    Ok(n) => break serde_json::Value::Number(n.into()),
+                    Err(_) if !is_required && raw.is_empty() => break serde_json::Value::Null,
+                    Err(_) => eprintln!("  Expected a whole number (integer)."),
+                },
+                "number" => match raw.parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
+                    Some(n) => break serde_json::Value::Number(n),
+                    None if !is_required && raw.is_empty() => break serde_json::Value::Null,
+                    None => eprintln!("  Expected a valid finite number."),
+                },
+                _ => break serde_json::Value::String(raw),
+            }
+        };
+        if !parsed_value.is_null() {
+            content.insert(key.clone(), parsed_value);
+        }
+    }
+    McpElicitationResponse::accept(Some(content))
+}
+
 async fn run_headless(
     client: LlmClient,
     workspace_dir: PathBuf,
@@ -637,11 +825,28 @@ async fn run_headless(
     output_format: OutputFormat,
     max_turns: usize,
 ) -> Result<()> {
+    let _elicit_guard = if std::io::stdin().is_terminal() && output_format == OutputFormat::Text {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<corex_tools::mcp::PendingMcpElicitation>();
+        tokio::spawn(async move {
+            while let Some(pending) = rx.recv().await {
+                let req = pending.request;
+                let resp = tokio::task::spawn_blocking(move || prompt_mcp_elicitation_on_stdin(&req))
+                    .await
+                    .unwrap_or_else(|_| corex_tools::mcp::McpElicitationResponse::cancel());
+                let _ = pending.reply.send(resp);
+            }
+        });
+        Some(corex_tools::mcp::McpElicitationGuard::install(tx))
+    } else {
+        None
+    };
+
     let mut tool_registry = ToolRegistry::new();
     corex_fleet::register_fleet_tools(&mut tool_registry);
     let mcp_cfg = client.get_config().mcp_servers;
     let has_enabled_mcp = mcp_cfg.values().any(|s| s.enabled);
-    let has_sudo = get_sudo_password().is_some();
+    let session_date = session.created_at.format("%Y-%m-%d").to_string();
     let ws_for_prompt = workspace_dir.clone();
     let ws_for_fleet = workspace_dir.clone();
 
@@ -656,7 +861,7 @@ async fn run_headless(
         async move {
             tokio::task::spawn_blocking(move || {
                 let prompt = PromptBuilder::new(&ws_for_prompt)
-                    .with_sudo_password(has_sudo)
+                    .with_date(session_date)
                     .build();
                 let fleet_nodes = !corex_fleet::FleetConfig::load_fast(Some(&ws_for_fleet)).all_nodes().is_empty();
                 (prompt, fleet_nodes)
@@ -669,23 +874,31 @@ async fn run_headless(
         tool_registry.register_many(mcp_loaded);
     }
 
+    let structured = output_format != OutputFormat::Text;
+    let _session_lease = match corex_core::SessionLease::acquire_for_session(&session) {
+        Ok(lease) => Some(lease),
+        Err(err) => {
+            if !structured {
+                eprintln!("Warning: {err}");
+            }
+            None
+        }
+    };
+
     session.add_message(Message::user(user_prompt.clone()));
 
     let mut messages = Vec::with_capacity(session.messages.len() + 1);
     messages.push(Message::system(system_prompt_text));
     for m in &session.messages {
         let is_preserved_system = m.role == "system"
-            && m.content.as_ref().and_then(|c| c.as_text()).map_or(false, |c| {
-                c.contains("<CONTEXT_SUMMARY>")
-                    || c.starts_with("TASK_DONE|")
-                    || c.starts_with("SUBAGENT_DONE|")
+            && m.content.as_ref().and_then(|c| c.as_text()).is_some_and(|c| {
+                c.contains("<CONTEXT_SUMMARY>") || corex_core::is_runtime_notification(c)
             });
         if m.role != "system" || is_preserved_system {
             messages.push(m.clone());
         }
     }
 
-    let structured = output_format != OutputFormat::Text;
     if !structured {
         use colored::Colorize;
         let you_badge = format!(
@@ -782,7 +995,14 @@ async fn run_headless(
 
         let cancel_token = CancellationToken::new();
         let mut request = messages.clone();
-        corex_core::session_images::keep_recent_images(&mut request, client.get_config().recent_images, session.images_dir().as_deref());
+        let req_cfg = client.get_config();
+        let is_deepseek = req_cfg.is_deepseek_endpoint() && !req_cfg.local_llm_enabled;
+        corex_core::session_images::keep_recent_images_for_provider(
+            &mut request,
+            req_cfg.recent_images,
+            session.images_dir().as_deref(),
+            is_deepseek,
+        );
         let mut active_spinner: Option<StatusSpinner> = Some(StatusSpinner::start(
             is_tty,
             "\x1b[90m",
@@ -805,6 +1025,7 @@ async fn run_headless(
         let mut assistant_text = String::new();
         let mut reasoning_text = String::new();
         let mut current_extra_content: Option<serde_json::Value> = None;
+        let mut current_server_tool_calls: Option<serde_json::Value> = None;
         let mut current_stage: u8 = 1; // 0 = idle, 1 = reasoning/waiting, 2 = content
         let mut finish_reason: Option<String> = None;
 
@@ -872,11 +1093,18 @@ async fn run_headless(
                 StreamEvent::ExtraContentDelta(ec) => {
                     current_extra_content = Some(ec);
                 }
+                StreamEvent::ServerToolCalls(calls) => {
+                    current_server_tool_calls = Some(calls);
+                }
                 StreamEvent::Notice(msg) => {
                     if let Some(mut s) = active_spinner.take() {
                         s.stop().await;
                     }
-                    println!("\n[INFO] {}\n", msg);
+                    if structured {
+                        eprintln!("[INFO] {}", msg);
+                    } else {
+                        println!("\n[INFO] {}\n", msg);
+                    }
                 }
                 StreamEvent::Compacting => {
                     if let Some(mut s) = active_spinner.take() {
@@ -902,16 +1130,19 @@ async fn run_headless(
                     }
                     for m in compacted_messages {
                         if m.role != "system"
-                            || m.content.as_ref().and_then(|c| c.as_text()).map_or(false, |c| {
+                            || m.content.as_ref().and_then(|c| c.as_text()).is_some_and(|c| {
                                 c.contains("<CONTEXT_SUMMARY>")
-                                    || c.starts_with("TASK_DONE|")
-                                    || c.starts_with("SUBAGENT_DONE|")
+                                    || corex_core::is_runtime_notification(c)
                             })
                         {
                             messages.push(m);
                         }
                     }
-                    println!("\n[INFO] {}\n", notice);
+                    if structured {
+                        eprintln!("[INFO] {}", notice);
+                    } else {
+                        println!("\n[INFO] {}\n", notice);
+                    }
                 }
                 StreamEvent::UsageUpdate(usage) => {
                     session.update_usage(&usage);
@@ -970,11 +1201,12 @@ async fn run_headless(
                 }
             }
 
-            let assistant_msg = Message::assistant_with_tools(
+            let mut assistant_msg = Message::assistant_with_tools(
                 text_opt,
                 cot_opt,
                 current_tool_calls.clone(),
             );
+            assistant_msg.server_tool_calls = current_server_tool_calls.take();
             messages.push(assistant_msg.clone());
             session.add_message(assistant_msg);
 
@@ -1023,40 +1255,54 @@ async fn run_headless(
                 let args_json = corex_core::parse_lenient_json(&call.function.arguments)
                     .unwrap_or(serde_json::Value::Null);
 
-                let (action_label, target_detail): (&str, std::borrow::Cow<'_, str>) = if call.function.name == "run_shell_command" || call.function.name == "shell" || call.function.name == "run_command" {
-                    let cmd = args_json.get("command").and_then(|c| c.as_str()).unwrap_or("").trim();
-                    ("Running command", std::borrow::Cow::Borrowed(cmd))
-                } else if call.function.name == "read_file" {
-                    let p = args_json.get("path").or_else(|| args_json.get("file_path")).and_then(|c| c.as_str()).unwrap_or("");
-                    ("Reading file", std::borrow::Cow::Borrowed(p))
-                } else if call.function.name == "write_file" {
-                    let p = args_json.get("path").or_else(|| args_json.get("file_path")).and_then(|c| c.as_str()).unwrap_or("");
-                    ("Writing file", std::borrow::Cow::Borrowed(p))
-                } else if call.function.name == "edit" || call.function.name == "apply_patch" {
-                    let p = args_json.get("path").or_else(|| args_json.get("file_path")).and_then(|c| c.as_str()).unwrap_or("");
-                    ("Editing file", std::borrow::Cow::Borrowed(p))
-                } else if call.function.name == "glob" || call.function.name == "ls" || call.function.name == "list_directory" {
-                    let p = args_json.get("path").or_else(|| args_json.get("dir")).and_then(|c| c.as_str()).unwrap_or(".");
-                    ("Exploring directory", std::borrow::Cow::Borrowed(p))
-                } else if call.function.name == "web_search" || call.function.name == "google_web_search" {
-                    let mut queries: Vec<&str> = Vec::new();
-                    if let Some(q) = args_json.get("query").and_then(|c| c.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                        queries.push(q);
+                let canon = corex_tools::policy::canonical_tool_name(&call.function.name);
+                let (action_label, target_detail): (&str, std::borrow::Cow<'_, str>) = match canon {
+                    "run_shell_command" => {
+                        let cmd = args_json
+                            .get("command")
+                            .or_else(|| args_json.get("cmd"))
+                            .or_else(|| args_json.get("CommandLine"))
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        ("Running command", std::borrow::Cow::Borrowed(cmd))
                     }
-                    if let Some(list) = args_json.get("queries").and_then(|v| v.as_array()) {
-                        for q in list.iter().filter_map(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                            if !queries.contains(&q) {
-                                queries.push(q);
+                    "read_file" => {
+                        let p = corex_tools::fs_tools::file_path_arg(&args_json).unwrap_or("");
+                        ("Reading file", std::borrow::Cow::Borrowed(p))
+                    }
+                    "write_file" => {
+                        let p = corex_tools::fs_tools::file_path_arg(&args_json).unwrap_or("");
+                        ("Writing file", std::borrow::Cow::Borrowed(p))
+                    }
+                    "edit" | "apply_patch" => {
+                        let p = corex_tools::fs_tools::file_path_arg(&args_json).unwrap_or("");
+                        ("Editing file", std::borrow::Cow::Borrowed(p))
+                    }
+                    "glob" | "ls" | "list_directory" => {
+                        let p = corex_tools::fs_tools::dir_path_arg(&args_json).unwrap_or(".");
+                        ("Exploring directory", std::borrow::Cow::Borrowed(p))
+                    }
+                    "web_search" => {
+                        let mut queries: Vec<&str> = Vec::new();
+                        if let Some(q) = args_json.get("query").and_then(|c| c.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                            queries.push(q);
+                        }
+                        if let Some(list) = args_json.get("queries").and_then(|v| v.as_array()) {
+                            for q in list.iter().filter_map(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                                if !queries.contains(&q) {
+                                    queries.push(q);
+                                }
                             }
                         }
+                        let joined = queries.join(" · ");
+                        ("Searching web", std::borrow::Cow::Owned(joined))
                     }
-                    let joined = queries.join(" · ");
-                    ("Searching web", std::borrow::Cow::Owned(joined))
-                } else if call.function.name == "web_fetch" {
-                    let u = args_json.get("url").and_then(|c| c.as_str()).unwrap_or("");
-                    ("Fetching web page", std::borrow::Cow::Borrowed(u))
-                } else {
-                    ("Running tool", std::borrow::Cow::Borrowed(call.function.name.as_str()))
+                    "web_fetch" => {
+                        let u = args_json.get("url").and_then(|c| c.as_str()).unwrap_or("");
+                        ("Fetching web page", std::borrow::Cow::Borrowed(u))
+                    }
+                    _ => ("Running tool", std::borrow::Cow::Borrowed(call.function.name.as_str())),
                 };
 
                 let display_detail = corex_core::truncate_ellipsis(&corex_core::sanitize_for_terminal(&target_detail), 70);
@@ -1065,6 +1311,22 @@ async fn run_headless(
                     let must_ask = corex_tools::policy::verdict(&tool_registry, &call.function.name, &args_json, &context, false)
                         == corex_tools::policy::Verdict::Ask;
                     if must_ask {
+                        if !std::io::stdin().is_terminal() || output_format != OutputFormat::Text {
+                            ordered_results[idx] = Some(HeadlessDone {
+                                call_id: call.id.clone(),
+                                tool_name: call.function.name.clone(),
+                                raw_args: call.function.arguments.clone(),
+                                output: format!(
+                                    "Action '{}' requires interactive user approval (outside workspace or mutating action), and this headless session has no interactive terminal prompt. Stay within the workspace using read-only tools, or ask the user to run with -y / --yolo.",
+                                    call.function.name
+                                ),
+                                action_label,
+                                display_detail,
+                                ok: false,
+                                err_msg: Some("Interactive approval required in non-TTY headless mode".to_string()),
+                            });
+                            continue;
+                        }
                         if is_tty {
                             print!("\r\x1b[2K");
                             use std::io::Write;
@@ -1104,7 +1366,7 @@ async fn run_headless(
                 }
 
                 if call.function.name == "ask_user" {
-                    let answer = ask_user_on_stdin(&args_json);
+                    let answer = ask_user_on_stdin(&args_json, structured);
                     ordered_results[idx] = Some(HeadlessDone {
                         call_id: call.id.clone(),
                         tool_name: call.function.name.clone(),
@@ -1150,16 +1412,25 @@ async fn run_headless(
                 while let Some(joined) = join_set.join_next().await {
                     if let Ok((idx, call_id, tool_name, raw_args, action_label, display_detail, res)) = joined {
                         let done = match res {
-                            Ok(o) => HeadlessDone {
-                                call_id,
-                                tool_name,
-                                raw_args,
-                                output: o.output,
-                                action_label,
-                                display_detail,
-                                ok: true,
-                                err_msg: None,
-                            },
+                            Ok(o) => {
+                                let ok = !o.is_error;
+                                let err_msg = (!ok).then(|| {
+                                    corex_core::truncate_ellipsis(
+                                        o.output.lines().next().unwrap_or("error").trim(),
+                                        120,
+                                    )
+                                });
+                                HeadlessDone {
+                                    call_id,
+                                    tool_name,
+                                    raw_args,
+                                    output: o.output,
+                                    action_label,
+                                    display_detail,
+                                    ok,
+                                    err_msg,
+                                }
+                            }
                             Err(e) => {
                                 let msg = format!("Error executing {}: {}", tool_name, e);
                                 HeadlessDone {
@@ -1180,6 +1451,7 @@ async fn run_headless(
                 tool_spinner.stop().await;
             }
 
+            let mut circuit_breaker_tripped = false;
             for done in ordered_results.into_iter().flatten() {
                 if structured {
                     let ev = serde_json::json!({
@@ -1214,13 +1486,15 @@ async fn run_headless(
                     session.add_message(msg);
                     continue;
                 }
-                // Huge output is cut to head + tail; the full text stays readable from a file.
                 let output = corex_core::spill_large_output(&done.tool_name, done.output);
-                // Advisory nudge when the model keeps repeating the exact same call.
-                let output = match corex_core::observe_tool_call(&done.tool_name, &done.raw_args) {
-                    Some(reminder) => format!("{}\n\n{}", output, reminder),
-                    None => output,
+                let (output, tripped) = match corex_core::check_tool_call(&done.tool_name, &done.raw_args) {
+                    corex_core::RepeatAction::Allow => (output, false),
+                    corex_core::RepeatAction::Remind(reminder) => (format!("{}\n\n{}", output, reminder), false),
+                    corex_core::RepeatAction::Block(reason) => (format!("{}\n\n{}", output, reason), true),
                 };
+                if tripped {
+                    circuit_breaker_tripped = true;
+                }
                 let tool_msg = Message::tool_response(done.call_id, output);
                 messages.push(tool_msg.clone());
                 session.add_message(tool_msg);
@@ -1231,6 +1505,13 @@ async fn run_headless(
                 session.add_message(image_msg);
             }
 
+            if circuit_breaker_tripped {
+                if !structured {
+                    eprintln!("\n[WARNING] Repeat-loop circuit breaker triggered. Stopping headless loop to protect API budget.");
+                }
+                break;
+            }
+
             continue;
         }
 
@@ -1238,7 +1519,92 @@ async fn run_headless(
             let cot_opt = if reasoning_text.is_empty() { None } else { Some(reasoning_text) };
             let mut final_msg = Message::assistant(assistant_text, cot_opt);
             final_msg.extra_content = current_extra_content.take();
+            final_msg.server_tool_calls = current_server_tool_calls.take();
+            messages.push(final_msg.clone());
             session.add_message(final_msg);
+        }
+
+        // Mirror TUI reactive wakeups: if the model spawned async subagents (`wait: false`) and
+        // ended its turn waiting for `SUBAGENT_DONE`, wait for in-flight subagents to finish,
+        // deliver their `SUBAGENT_DONE` reports, and continue to the next synthesis turn.
+        let mut subagent_reports: Vec<(String, String, String, String)> = corex_core::subagent::get_subagent_manager()
+            .lock()
+            .map(|mut mgr| mgr.drain_unacknowledged())
+            .unwrap_or_default();
+        let active_subs = corex_core::subagent::get_subagent_manager()
+            .lock()
+            .map(|mgr| mgr.active_count())
+            .unwrap_or(0);
+        if active_subs > 0 && turn_count < max_headless_turns {
+            const SUBAGENT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+            let wait_deadline = tokio::time::Instant::now() + SUBAGENT_WAIT_TIMEOUT;
+            let mut sub_spinner = StatusSpinner::start(
+                is_tty,
+                "\x1b[36m",
+                format!("Waiting for {} background subagent(s)...", active_subs),
+            );
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
+            loop {
+                if tokio::time::Instant::now() >= wait_deadline {
+                    if let Ok(mut mgr) = corex_core::subagent::get_subagent_manager().lock() {
+                        let active_ids: Vec<String> = mgr
+                            .list()
+                            .into_iter()
+                            .filter(|t| t.status.is_active())
+                            .map(|t| t.id.clone())
+                            .collect();
+                        for id in active_ids {
+                            mgr.cancel(&id);
+                        }
+                    }
+                    eprintln!("\n[WARNING] Timed out waiting for background subagent(s) after 120s.");
+                    break;
+                }
+                tokio::select! {
+                    _ = &mut ctrl_c => {
+                        if let Ok(mut mgr) = corex_core::subagent::get_subagent_manager().lock() {
+                            let active_ids: Vec<String> = mgr
+                                .list()
+                                .into_iter()
+                                .filter(|t| t.status.is_active())
+                                .map(|t| t.id.clone())
+                                .collect();
+                            for id in active_ids {
+                                mgr.cancel(&id);
+                            }
+                        }
+                        break;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {}
+                }
+                let (drained, remaining) = match corex_core::subagent::get_subagent_manager().lock() {
+                    Ok(mut mgr) => (mgr.drain_unacknowledged(), mgr.active_count()),
+                    Err(_) => (Vec::new(), 0),
+                };
+                subagent_reports.extend(drained);
+                if remaining == 0 {
+                    break;
+                }
+            }
+            sub_spinner.stop().await;
+        }
+        if !subagent_reports.is_empty() && turn_count < max_headless_turns {
+            const SUBAGENT_DONE_MAX_BYTES: usize = 16_000;
+            for (sub_id, role, dur, output) in subagent_reports {
+                let mut msg_text = format!("SUBAGENT_DONE|{}|{}|{}\n", sub_id, role.to_uppercase(), dur);
+                let trimmed = output.trim_end();
+                if trimmed.len() > SUBAGENT_DONE_MAX_BYTES {
+                    msg_text.push_str(corex_core::safe_truncate_str(trimmed, SUBAGENT_DONE_MAX_BYTES));
+                    msg_text.push_str("\n[... report truncated; use subagent status/log for full output ...]");
+                } else {
+                    msg_text.push_str(trimmed);
+                }
+                let sys_msg = Message::system(msg_text);
+                messages.push(sys_msg.clone());
+                session.add_message(sys_msg);
+            }
+            continue;
         }
         break;
     }
@@ -1247,17 +1613,23 @@ async fn run_headless(
     let _ = session.save();
     if structured {
         let cfg = client.get_config();
+        let spend = client.spend();
         let payload = serde_json::json!({
             "type": "done",
+            "session_id": session.id,
             "response": final_response_text,
             "model": cfg.model,
             "provider": cfg.active_provider,
             "turns": turn_count.min(max_headless_turns),
             "tool_calls": recorded_tool_calls,
             "usage": {
-                "prompt_tokens": session.total_usage.prompt_tokens,
-                "completion_tokens": session.total_usage.completion_tokens,
-                "total_tokens": session.total_usage.total_tokens,
+                "prompt_tokens": spend.usage.prompt_tokens,
+                "prompt_cache_hit_tokens": spend.usage.prompt_cache_hit_tokens,
+                "prompt_cache_miss_tokens": spend.usage.prompt_cache_miss_tokens,
+                "completion_tokens": spend.usage.completion_tokens,
+                "total_tokens": spend.usage.total_tokens,
+                "cost_usd": spend.cost,
+                "saved_usd": spend.saved,
             }
         });
         println!("{payload}");

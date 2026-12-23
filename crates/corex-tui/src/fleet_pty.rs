@@ -15,15 +15,21 @@ pub struct FleetPtySession {
     pair: Mutex<PtyPair>,
     writer: Mutex<Box<dyn Write + Send>>,
     parser: Arc<Mutex<vt100::Parser>>,
-    child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
+    child: Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>,
     dirty: Arc<AtomicBool>,
 }
 
 impl Drop for FleetPtySession {
     fn drop(&mut self) {
-        let mut child = self.child.lock();
-        let _ = child.kill();
-        let _ = child.wait();
+        if let Some(mut child) = self.child.lock().take() {
+            // Reap the SSH child off the UI thread so dropping/reconnecting a PTY never stalls typing.
+            let _ = std::thread::Builder::new()
+                .name("pty-reaper".to_string())
+                .spawn(move || {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                });
+        }
     }
 }
 
@@ -130,7 +136,7 @@ impl FleetPtySession {
             pair: Mutex::new(pair),
             writer: Mutex::new(writer),
             parser,
-            child: Mutex::new(child),
+            child: Mutex::new(Some(child)),
             dirty,
         })
     }
@@ -215,18 +221,20 @@ impl FleetPtySession {
 
     /// Checks whether the SSH process is still alive.
     pub fn is_alive(&self) -> bool {
-        match self.child.lock().try_wait() {
-            Ok(Some(_)) => false,
-            Ok(None) => true,
-            Err(_) => false,
+        let mut guard = self.child.lock();
+        match guard.as_mut().map(|c| c.try_wait()) {
+            Some(Ok(Some(_))) => false,
+            Some(Ok(None)) => true,
+            _ => false,
         }
     }
 
     pub fn exit_code(&self) -> Option<u32> {
-        match self.child.lock().try_wait() {
-            Ok(Some(status)) => Some(status.exit_code()),
-            Ok(None) => None,
-            Err(_) => Some(1),
+        let mut guard = self.child.lock();
+        match guard.as_mut().map(|c| c.try_wait()) {
+            Some(Ok(Some(status))) => Some(status.exit_code()),
+            Some(Ok(None)) => None,
+            _ => Some(1),
         }
     }
 

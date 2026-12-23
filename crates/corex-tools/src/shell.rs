@@ -14,6 +14,23 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+tokio::task_local! {
+    pub static IN_SUBAGENT_EXEC: bool;
+    pub static TOOL_CANCEL_TOKEN: tokio_util::sync::CancellationToken;
+}
+
+pub fn in_subagent_exec() -> bool {
+    IN_SUBAGENT_EXEC.try_with(|v| *v).unwrap_or(false)
+}
+
+pub fn current_cancel_token() -> Option<tokio_util::sync::CancellationToken> {
+    TOOL_CANCEL_TOKEN.try_with(|t| t.clone()).ok()
+}
+
+/// Hard cap (ms) before any foreground shell command automatically detaches to background.
+pub const DEFAULT_WAIT_MS: u64 = 10_000;
+pub const MAX_WAIT_MS: u64 = 10_000;
+
 /// Exit code of a child killed by a signal, using the shell convention `128 + signal`.
 #[cfg(unix)]
 fn signal_exit_code(status: &std::process::ExitStatus) -> Option<i32> {
@@ -40,6 +57,131 @@ use crate::background::get_task_manager;
 use crate::types::{Tool, ToolContext, ToolOutput};
 
 const BASH_SHOPT_GUARD: &str = r#"sudo() { local -a _a=(); for _x in "$@"; do [ "$_x" != "-n" ] && [ "$_x" != "--non-interactive" ] && _a+=("$_x"); done; if [ -n "$SUDO_ASKPASS" ]; then command sudo -A "${_a[@]}"; else command sudo "${_a[@]}"; fi; }; "#;
+
+const POWERSHELL_UTF8_PREAMBLE: &str =
+    "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; ";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellKind {
+    Bash,
+    PowerShell7,
+    WindowsPowerShell,
+    GitBash,
+    Cmd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellSpec {
+    pub kind: ShellKind,
+    pub program: PathBuf,
+    pub display_name: &'static str,
+}
+
+#[cfg(windows)]
+fn find_on_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn find_git_bash() -> Option<PathBuf> {
+    if let Some(p) = find_on_path("bash.exe") {
+        // Avoid WSL's System32\bash.exe shim unless explicitly requested.
+        let lower = p.to_string_lossy().to_ascii_lowercase();
+        if !lower.contains("\\system32\\bash.exe") {
+            return Some(p);
+        }
+    }
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            for rel in ["Git\\bin\\bash.exe", "Git\\usr\\bin\\bash.exe", "Programs\\Git\\bin\\bash.exe"] {
+                let candidate = PathBuf::from(&base).join(rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_shell() -> &'static ShellSpec {
+    static DETECTED: OnceLock<ShellSpec> = OnceLock::new();
+    DETECTED.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            ShellSpec {
+                kind: ShellKind::Bash,
+                program: PathBuf::from("bash"),
+                display_name: "bash",
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(pref) = std::env::var("COREX_SHELL") {
+                let p = pref.trim().to_ascii_lowercase();
+                if p == "pwsh" || p == "powershell7" {
+                    if let Some(bin) = find_on_path("pwsh.exe") {
+                        return ShellSpec { kind: ShellKind::PowerShell7, program: bin, display_name: "PowerShell 7 (pwsh)" };
+                    }
+                } else if p == "powershell" {
+                    if let Some(bin) = find_on_path("powershell.exe") {
+                        return ShellSpec { kind: ShellKind::WindowsPowerShell, program: bin, display_name: "Windows PowerShell" };
+                    }
+                } else if p == "bash" || p == "git-bash" {
+                    if let Some(bin) = find_git_bash() {
+                        return ShellSpec { kind: ShellKind::GitBash, program: bin, display_name: "Git Bash" };
+                    }
+                } else if p == "cmd" {
+                    let comspec = std::env::var_os("COMSPEC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cmd.exe"));
+                    return ShellSpec { kind: ShellKind::Cmd, program: comspec, display_name: "cmd.exe" };
+                }
+            }
+            if let Some(bin) = find_on_path("pwsh.exe") {
+                return ShellSpec { kind: ShellKind::PowerShell7, program: bin, display_name: "PowerShell 7 (pwsh)" };
+            }
+            if let Some(bin) = find_on_path("powershell.exe") {
+                return ShellSpec { kind: ShellKind::WindowsPowerShell, program: bin, display_name: "Windows PowerShell" };
+            }
+            if let Some(bin) = find_git_bash() {
+                return ShellSpec { kind: ShellKind::GitBash, program: bin, display_name: "Git Bash" };
+            }
+            let comspec = std::env::var_os("COMSPEC")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+            ShellSpec { kind: ShellKind::Cmd, program: comspec, display_name: "cmd.exe" }
+        }
+    })
+}
+
+pub fn build_shell_command(command_str: &str, spec: &ShellSpec, inject_bash_sudo_guard: bool) -> Command {
+    let mut cmd = Command::new(&spec.program);
+    match spec.kind {
+        ShellKind::Bash | ShellKind::GitBash => {
+            let script = if inject_bash_sudo_guard {
+                format!("{BASH_SHOPT_GUARD} {command_str}")
+            } else {
+                command_str.to_string()
+            };
+            cmd.arg("-c").arg(script);
+        }
+        ShellKind::PowerShell7 | ShellKind::WindowsPowerShell => {
+            let script = format!("{POWERSHELL_UTF8_PREAMBLE}{command_str}");
+            cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+                .arg(script);
+        }
+        ShellKind::Cmd => {
+            cmd.args(["/D", "/C"]).arg(command_str);
+        }
+    }
+    cmd
+}
 
 fn askpass_dir() -> PathBuf {
     let dir = corex_core::config::corex_runtime_dir();
@@ -75,8 +217,10 @@ pub fn get_or_create_askpass_script() -> PathBuf {
             // POSIX single-quoting: `{:?}` (Rust Debug) is not shell syntax and would let `$` or
             // backticks in the home path expand inside the helper.
             let quoted_cred = format!("'{}'", cred_path.to_string_lossy().replace('\'', "'\\''"));
+            // Claim each one-time ticket atomically via `mv` before reading it so parallel `sudo`
+            // commands inside one invocation cannot race on the same file.
             let script_content = format!(
-                "#!/bin/sh\nCRED={}\nif [ -f \"$CRED\" ]; then\n    cat \"$CRED\"\n    rm -f \"$CRED\"\n    exit 0\nfi\nexit 1\n",
+                "#!/bin/sh\nif [ -n \"$COREX_ASKPASS_DIR\" ] && [ -d \"$COREX_ASKPASS_DIR\" ]; then\n    for CRED in \"$COREX_ASKPASS_DIR\"/.askpass_cred.*; do\n        case \"$CRED\" in *.taken) continue ;; esac\n        if [ -f \"$CRED\" ]; then\n            CLAIMED=\"$CRED.$$.taken\"\n            if mv \"$CRED\" \"$CLAIMED\" 2>/dev/null; then\n                cat \"$CLAIMED\"\n                rm -f \"$CLAIMED\"\n                exit 0\n            fi\n        fi\n    done\n    exit 1\nfi\nCRED={}\nif [ -f \"$CRED\" ]; then\n    CLAIMED=\"$CRED.$$.taken\"\n    if mv \"$CRED\" \"$CLAIMED\" 2>/dev/null; then\n        cat \"$CLAIMED\"\n        rm -f \"$CLAIMED\"\n        exit 0\n    fi\nfi\nexit 1\n",
                 quoted_cred
             );
 
@@ -104,20 +248,96 @@ pub fn get_or_create_askpass_script() -> PathBuf {
         .clone()
 }
 
+const ASKPASS_TICKETS_PER_INVOCATION: usize = 16;
+
+fn scrub_and_remove_file(path: &Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    if let Ok(meta) = fs::metadata(path) {
+        let len = (meta.len() as usize).clamp(64, 4096);
+        if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path) {
+            let _ = file.seek(SeekFrom::Start(0));
+            let _ = file.write_all(&vec![0u8; len]);
+            let _ = file.flush();
+        }
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn clean_askpass_invocation(inv_dir: &Path) {
+    if let Ok(entries) = fs::read_dir(inv_dir) {
+        for entry in entries.flatten() {
+            scrub_and_remove_file(&entry.path());
+        }
+    }
+    let _ = fs::remove_dir(inv_dir);
+}
+
+fn sweep_stale_askpass_dirs(base: &Path) {
+    let my_pid = std::process::id();
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(rest) = s.strip_prefix("inv-") else { continue };
+        let Some(pid_str) = rest.split('-').next() else { continue };
+        let Ok(pid) = pid_str.parse::<u32>() else { continue };
+        if pid == my_pid {
+            continue;
+        }
+        #[cfg(unix)]
+        let alive = pid > 0 && pid <= i32::MAX as u32 && unsafe { libc::kill(pid as i32, 0) == 0 };
+        #[cfg(not(unix))]
+        let alive = false;
+        if !alive {
+            clean_askpass_invocation(&entry.path());
+        }
+    }
+}
+
+/// Stages an isolated private directory of one-time 0600 credential tickets for a single
+/// `run_shell_command` invocation so parallel `sudo` tool calls and compound `for ...; do sudo ...; done`
+/// loops never race on a single shared `.askpass_cred` file, while `askpass.sh` atomically claims
+/// and unlinks each ticket immediately upon reading it.
+pub fn stage_askpass_invocation(password: &str) -> Option<PathBuf> {
+    static NEXT_INV_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let base = askpass_dir();
+    corex_core::ensure_private_dir(&base).ok()?;
+    sweep_stale_askpass_dirs(&base);
+    let id = NEXT_INV_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let inv_dir = base.join(format!("inv-{}-{}", std::process::id(), id));
+    corex_core::ensure_private_dir(&inv_dir).ok()?;
+    for idx in 0..ASKPASS_TICKETS_PER_INVOCATION {
+        let ticket = inv_dir.join(format!(".askpass_cred.{:02}", idx));
+        if corex_core::write_private(&ticket, password).is_err() {
+            clean_askpass_invocation(&inv_dir);
+            return None;
+        }
+    }
+    Some(inv_dir)
+}
+
 pub fn clean_askpass_credential() {
     let dir = askpass_dir();
     let cred_path = dir.join(".askpass_cred");
-    if cred_path.exists() {
-        let _ = corex_core::write_private(&cred_path, [0u8; 64]);
-        let _ = fs::remove_file(cred_path);
+    scrub_and_remove_file(&cred_path);
+    sweep_stale_askpass_dirs(&dir);
+    let own_prefix = format!("inv-{}-", std::process::id());
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&own_prefix) {
+                clean_askpass_invocation(&entry.path());
+            }
+        }
     }
 }
 
 pub fn write_askpass_credential(password: &str) -> Option<PathBuf> {
-    clean_askpass_credential();
     let dir = askpass_dir();
     let _ = corex_core::ensure_private_dir(&dir);
     let cred_path = dir.join(".askpass_cred");
+    scrub_and_remove_file(&cred_path);
     if corex_core::write_private(&cred_path, password).is_ok() {
         Some(cred_path)
     } else {
@@ -136,6 +356,81 @@ fn cleaned_command(cmd_str: &str) -> Option<String> {
     }
     let cleaned = strip_benign_redirects(trimmed);
     (!cleaned.contains('>') && !cleaned.contains('<')).then_some(cleaned)
+}
+
+/// Allowlist of `(binary, subcommand)` pairs safe to generalize into a reusable prefix rule when
+/// the user picks `[p] Always allow`. Everything outside this allowlist (including any flag-first
+/// invocation such as `tar -xzf`, `git -C`, `sed -i`, `mv -f`, or interpreters/shells/build tools)
+/// stays pinned to the exact literal command segment.
+fn safe_prefix_rule_for_words(words: &[&str]) -> Option<String> {
+    let raw_bin = words.first()?.rsplit(['/', '\\']).next().unwrap_or(words[0]);
+    let bin_lower = raw_bin.to_ascii_lowercase();
+    let bin = bin_lower.strip_suffix(".exe").unwrap_or(&bin_lower);
+    // Never generalize when the first argument is a flag (e.g. `git -C repo`, `tar -xzf`).
+    let sub = words.get(1).copied().filter(|w| !w.starts_with('-'));
+    match (bin, sub) {
+        ("git", Some("status" | "diff" | "log" | "show" | "branch" | "tag" | "rev-parse" | "grep" | "blame" | "ls-files")) => {
+            Some(format!("git {}", sub.unwrap()))
+        }
+        ("cargo", Some("check" | "test" | "clippy" | "fmt" | "doc" | "metadata" | "tree" | "bench" | "build")) => {
+            Some(format!("cargo {}", sub.unwrap()))
+        }
+        ("go", Some("test" | "vet" | "build" | "fmt" | "list" | "mod" | "version")) => {
+            Some(format!("go {}", sub.unwrap()))
+        }
+        ("npm" | "pnpm" | "yarn", Some("test" | "lint" | "build" | "check" | "typecheck")) => {
+            Some(format!("{} {}", bin, sub.unwrap()))
+        }
+        ("docker" | "podman", Some("ps" | "images" | "logs" | "inspect" | "stats" | "version")) => {
+            Some(format!("{} {}", bin, sub.unwrap()))
+        }
+        ("kubectl", Some("get" | "describe" | "logs" | "version" | "cluster-info")) => {
+            Some(format!("kubectl {}", sub.unwrap()))
+        }
+        ("pytest" | "jest" | "vitest" | "tsc" | "pyright" | "mypy" | "ruff" | "eslint" | "prettier", _) => {
+            Some(bin.to_string())
+        }
+        _ => None,
+    }
+}
+
+pub fn suggest_allow_always_patterns(cmd: &str) -> Vec<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let has_complex_ops = trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains('`')
+        || trimmed.contains('$')
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r');
+    if has_complex_ops {
+        return vec![trimmed.to_string()];
+    }
+
+    let mut rules = Vec::new();
+    for seg in split_segments(trimmed) {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let words = command_words(seg);
+        if words.is_empty() {
+            continue;
+        }
+        let rule = safe_prefix_rule_for_words(&words).unwrap_or_else(|| seg.to_string());
+        if !rule.is_empty() && !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    if rules.is_empty() {
+        vec![trimmed.to_string()]
+    } else {
+        rules
+    }
 }
 
 pub fn is_known_safe_command(cmd_str: &str) -> bool {
@@ -166,18 +461,48 @@ pub fn runs_without_asking(cmd_str: &str, allowed: &HashSet<String>, cwd: &Path,
     })
 }
 
+fn wrapper_option_takes_arg(wrapper: &str, opt: &str) -> bool {
+    match wrapper {
+        "timeout" => matches!(opt, "-s" | "--signal" | "-k" | "--kill-after"),
+        "stdbuf" => matches!(opt, "-i" | "--input" | "-o" | "--output" | "-e" | "--error"),
+        "nice" => matches!(opt, "-n" | "--adjustment"),
+        "ionice" => matches!(opt, "-c" | "-n" | "-p" | "-P" | "-u"),
+        "env" => matches!(opt, "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"),
+        _ => false,
+    }
+}
+
 fn command_words(segment: &str) -> Vec<&str> {
     let mut parts: Vec<&str> = segment.split_whitespace().map(strip_outer_quotes).collect();
     loop {
         let assignments = parts.iter().take_while(|p| is_env_assignment(p)).count();
         parts.drain(..assignments);
-        match parts.first() {
+        match parts.first().copied() {
             Some(cmd) if is_wrapper(cmd) => {
-                let options = parts[1..]
-                    .iter()
-                    .take_while(|p| p.starts_with('-') || p.chars().all(|c| c.is_ascii_digit()))
-                    .count();
-                parts.drain(..=options);
+                let mut i = 1;
+                while i < parts.len() {
+                    let p = parts[i];
+                    if p == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if p.starts_with('-') {
+                        if wrapper_option_takes_arg(cmd, p) && i + 1 < parts.len() {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    } else if cmd == "timeout" && (p.chars().all(|c| c.is_ascii_digit() || c == '.') || p.ends_with(['s', 'm', 'h', 'd'])) {
+                        // Consume timeout's positional DURATION argument once and stop.
+                        i += 1;
+                        break;
+                    } else if is_env_assignment(p) && cmd == "env" {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                parts.drain(..i);
             }
             _ => return parts,
         }
@@ -594,6 +919,29 @@ fn is_dangerous_env_assignment(tok: &str) -> bool {
                 | "MFLAGS"
                 | "LESSOPEN"
                 | "LESSCLOSE"
+                | "RUSTFLAGS"
+                | "CARGO_ENCODED_RUSTFLAGS"
+                | "CARGO_HOME"
+                | "RUSTUP_HOME"
+                | "NPM_CONFIG_SCRIPT_SHELL"
+                | "CC"
+                | "CXX"
+                | "CFLAGS"
+                | "LDFLAGS"
+                | "HOME"
+                | "XDG_CONFIG_HOME"
+                | "NODE_PATH"
+                | "RUBYLIB"
+                | "PYTHONUSERBASE"
+                | "DOCKER_HOST"
+                | "KUBECONFIG"
+                | "AWKPATH"
+                | "ZDOTDIR"
+                | "TMPDIR"
+                | "SSH_AUTH_SOCK"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
         )
     {
         return true;
@@ -761,47 +1109,89 @@ fn token_is_home_root(tok: &str) -> bool {
     BaseDirs::new().is_some_and(|b| resolve_token_path(v) == b.home_dir())
 }
 
-/// `rm` aimed at the home directory itself: wipes every project and credential at once.
-fn removes_home(cmd: &str) -> bool {
-    split_segments(cmd).iter().any(|seg| {
-        let mut parts = seg.split_whitespace();
-        parts.next().is_some_and(|c| c.rsplit('/').next() == Some("rm")) && parts.any(token_is_home_root)
-    })
+/// `rm` aimed at the home directory or `/` with recursive+force flags: wipes everything.
+fn is_destructive_rm(words: &[&str]) -> bool {
+    let Some((first, args)) = words.split_first() else {
+        return false;
+    };
+    if first.rsplit('/').next() != Some("rm") {
+        return false;
+    }
+    if args.iter().any(|t| token_is_home_root(t)) {
+        return true;
+    }
+    let mut recursive = false;
+    let mut force = false;
+    let mut targets_root = false;
+    for tok in args {
+        if *tok == "--recursive" {
+            recursive = true;
+        } else if *tok == "--force" {
+            force = true;
+        } else if let Some(flags) = tok.strip_prefix('-').filter(|f| !f.starts_with('-')) {
+            if flags.contains('r') || flags.contains('R') {
+                recursive = true;
+            }
+            if flags.contains('f') {
+                force = true;
+            }
+        } else if *tok == "/" || *tok == "/*" {
+            targets_root = true;
+        }
+    }
+    recursive && force && targets_root
 }
 
 /// True when `cmd` references sensitive credentials, protected shell/git/cargo files, or system-wide destructive patterns.
 pub fn command_references_sensitive_or_protected_path(cmd: &str) -> bool {
     let lower = cmd.to_ascii_lowercase();
-    if lower.contains("rm -rf /")
-        || lower.starts_with("mkfs")
-        || lower.contains(" mkfs")
-        || lower.contains("dd if=")
-        || lower.starts_with("reboot")
-        || lower.starts_with("poweroff")
-        || lower.starts_with("shutdown")
-        || removes_home(cmd)
-    {
+    if lower.contains("dd if=") {
         return true;
     }
-    // `crontab <file>` / `crontab -` installs jobs that run on their own; only listing is harmless.
-    if split_segments(cmd).iter().any(|seg| {
-        let mut parts = seg.split_whitespace();
-        parts.next() == Some("crontab") && parts.next() != Some("-l")
-    }) {
-        return true;
-    }
-    for tok in cmd.split_whitespace() {
-        let stripped_redir =
-            tok.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '>' | '<' | '&'));
-        if token_references_sensitive_path(tok)
-            || (!stripped_redir.is_empty() && token_references_sensitive_path(stripped_redir))
+    for seg in split_segments(cmd) {
+        let words = command_words(seg);
+        let Some((first, args)) = words.split_first() else {
+            continue;
+        };
+        let bin = first.rsplit('/').next().unwrap_or(first).to_ascii_lowercase();
+        if bin == "sudo" || bin == "doas" || bin == "pkexec" {
+            // Inspect the command following sudo/doas flags too.
+            let inner: Vec<&str> = args.iter().copied().skip_while(|a| a.starts_with('-')).collect();
+            if let Some((inner_first, inner_args)) = inner.split_first() {
+                let inner_bin = inner_first.rsplit('/').next().unwrap_or(inner_first).to_ascii_lowercase();
+                if is_destructive_rm(&inner)
+                    || inner_bin.starts_with("mkfs")
+                    || matches!(inner_bin.as_str(), "reboot" | "poweroff" | "shutdown" | "halt")
+                    || (inner_bin == "crontab" && inner_args.first().copied() != Some("-l"))
+                {
+                    return true;
+                }
+            }
+        }
+        if is_destructive_rm(&words)
+            || bin.starts_with("mkfs")
+            || matches!(bin.as_str(), "reboot" | "poweroff" | "shutdown" | "halt")
+            || (bin == "crontab" && args.first().copied() != Some("-l"))
         {
             return true;
         }
-        let clean = stripped_redir
-            .trim_matches(|c| c == '\'' || c == '"' || c == ';' || c == ')' || c == '(');
-        if !clean.is_empty() && !clean.starts_with('-') {
-            if crate::fs_tools::is_protected_write_path(&resolve_token_path(clean)) {
+    }
+    for raw_tok in cmd.split_whitespace() {
+        // Also split glued redirections such as `cat>.env` or `echo>>~/.bashrc`.
+        for tok in raw_tok.split(['>', '<']) {
+            let stripped_redir =
+                tok.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '>' | '<' | '&'));
+            if token_references_sensitive_path(tok)
+                || (!stripped_redir.is_empty() && token_references_sensitive_path(stripped_redir))
+            {
+                return true;
+            }
+            let clean = stripped_redir
+                .trim_matches(|c| c == '\'' || c == '"' || c == ';' || c == ')' || c == '(');
+            if !clean.is_empty()
+                && !clean.starts_with('-')
+                && crate::fs_tools::is_protected_write_path(&resolve_token_path(clean))
+            {
                 return true;
             }
         }
@@ -900,7 +1290,7 @@ fn is_single_segment_safe(segment: &str) -> bool {
             "wc", "cut", "tr", "tac", "nl", "echo", "printf", "stat",
             "strings", "column", "pwd", "which", "whereis", "whoami", "id",
             "uname", "uptime", "lscpu", "free", "df", "du", "lsblk", "nproc", "arch",
-            "top", "expr", "seq", "true", "false", "test", "numfmt", "sensors",
+            "expr", "seq", "true", "false", "test", "numfmt", "sensors",
             "lshw", "lspci", "lsusb", "dmidecode",
             "glxinfo", "vulkaninfo", "clinfo", "inxi",
             // Read-only inspection / text-processing additions
@@ -909,7 +1299,7 @@ fn is_single_segment_safe(segment: &str) -> bool {
             "sha384sum", "sha512sum", "cksum", "sum", "od", "hexdump",
             "vmstat", "iostat", "pgrep", "pidof", "pstree", "bc", "factor", "zipinfo",
             "apt-cache", "dpkg-query", "who", "w", "last", "groups", "getfacl", "lsattr",
-            "blkid", "findmnt", "mountpoint", "zcat", "zgrep", "zless", "bzcat", "xzcat",
+            "blkid", "findmnt", "mountpoint", "zcat", "zgrep", "bzcat", "xzcat",
             "comm", "join", "paste", "fold", "fmt", "tsort", "look",
         ]
         .into_iter()
@@ -918,6 +1308,38 @@ fn is_single_segment_safe(segment: &str) -> bool {
 
     if safe_tools.contains(cmd) {
         return true;
+    }
+
+    // Read-only Windows / PowerShell inspection commands (matched case-insensitively).
+    static SAFE_WINDOWS_TOOLS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let safe_win = SAFE_WINDOWS_TOOLS.get_or_init(|| {
+        [
+            "get-childitem", "gci", "get-content", "gc", "get-location", "gl",
+            "get-item", "gi", "get-itemproperty", "gp", "get-process", "gps",
+            "get-service", "gsv", "get-date", "get-host", "get-computerinfo",
+            "get-volume", "get-disk", "get-partition", "get-netipaddress",
+            "get-netipconfiguration", "get-nettcpconnection", "select-string", "sls",
+            "measure-object", "format-table", "ft", "format-list", "fl",
+            "sort-object", "select-object", "where", "where.exe", "systeminfo",
+            "hostname", "tasklist", "ipconfig", "ver", "driverquery", "chcp",
+        ]
+        .into_iter()
+        .collect()
+    });
+    let cmd_lower = cmd.to_ascii_lowercase();
+    let cmd_stem = cmd_lower.strip_suffix(".exe").unwrap_or(&cmd_lower);
+    if safe_win.contains(cmd_lower.as_str()) || safe_win.contains(cmd_stem) {
+        return true;
+    }
+
+    // `top` is only non-interactive when run in batch mode (`-b`) with a bounded iteration count (`-n`);
+    // bare `top` hangs forever and detaches into an orphan CPU-spinning background task.
+    if cmd == "top" {
+        let has_batch = parts[1..].iter().any(|&p| short_cluster_contains(p, 'b'));
+        let has_count = parts[1..].iter().any(|&p| {
+            short_cluster_contains(p, 'n') || p.starts_with("-n")
+        });
+        return has_batch && has_count;
     }
 
     if cmd == "file" {
@@ -1515,13 +1937,26 @@ fn segment_matches_allowed(segment: &str, allowed: &HashSet<String>) -> bool {
         .file_name()
         .and_then(|f| f.to_str())
         .unwrap_or(clean_first);
+    // Reject dangerous flags on prefix-matched invocations (e.g. `git diff --output=/tmp/x`, `git -c`, `docker run --privileged`).
+    let has_dangerous_override_flag = match base {
+        "git" => parts.iter().skip(1).any(|a| {
+            *a == "-c"
+                || *a == "--exec-path"
+                || a.starts_with("--output=")
+                || *a == "--output"
+                || *a == "--upload-pack"
+        }),
+        "docker" | "podman" => parts.iter().skip(1).any(|a| *a == "--privileged" || *a == "-v" || a.starts_with("--volume")),
+        _ => false,
+    };
     let clean_seg = parts.join(" ");
     allowed.iter().any(|entry| {
         let e = entry.trim();
         !e.is_empty()
             && (clean_seg == e
-                || clean_seg.starts_with(&format!("{} ", e))
-                || (!clean_first.contains('/') && base == e))
+                || (!has_dangerous_override_flag
+                    && (clean_seg.starts_with(&format!("{} ", e))
+                        || (!clean_first.contains('/') && base == e))))
     })
 }
 
@@ -1636,7 +2071,7 @@ impl Tool for ShellTool {
     }
 
     fn description(&self) -> &'static str {
-        "Executes a bash shell command with adaptive execution timeout. By default waits up to 5000ms; if the command completes within that window, returns output immediately. If it runs longer (e.g. servers, long builds, watchers), it automatically detaches to a background task with a Task ID (PID). Set 'wait_ms_before_async' to configure the wait window or 'is_background: true' to detach immediately."
+        "Executes a bash shell command with adaptive execution timeout. Waits at most 10000ms (10s); if the command completes within that window, returns output immediately. Any command that takes longer than 10 seconds automatically detaches to a background task with a Task ID (PID). Set 'wait_ms_before_async' (0..=10000ms) for a shorter wait window or 'is_background: true' to detach immediately."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -1649,8 +2084,8 @@ impl Tool for ShellTool {
                 },
                 "wait_ms_before_async": {
                     "type": "integer",
-                    "maximum": 15000,
-                    "description": "Milliseconds to wait before automatically detaching to background (default: 5000ms, max: 15000ms). Never pass large values to block synchronously; long tasks must run in background."
+                    "maximum": 10000,
+                    "description": "Milliseconds to wait before automatically detaching to background (default: 10000ms, hard max: 10000ms). Any command taking >10s automatically moves to background. Use 'is_background: true' for daemons/servers that never exit."
                 },
                 "is_background": {
                     "type": "boolean",
@@ -1666,10 +2101,14 @@ impl Tool for ShellTool {
     }
 
     fn needs_confirmation(&self, args: &serde_json::Value, context: &ToolContext) -> bool {
-        let cwd = match args.get("cwd").or_else(|| args.get("Cwd")).and_then(|v| v.as_str()) {
+        let roots: Vec<&Path> = std::iter::once(&context.workspace_dir)
+            .chain(&context.extra_dirs)
+            .map(PathBuf::as_path)
+            .collect();
+        let cwd = match args.get("cwd").or_else(|| args.get("Cwd")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
             Some(cwd) => {
-                let resolved = context.workspace_dir.join(cwd);
-                if !crate::fs_tools::is_within_workspace(&resolved, &context.workspace_dir) {
+                let resolved = crate::fs_tools::resolve_path(&context.workspace_dir, cwd);
+                if !roots.iter().any(|root| crate::fs_tools::is_within_workspace(&resolved, root)) {
                     return true;
                 }
                 resolved
@@ -1681,10 +2120,6 @@ impl Tool for ShellTool {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let allowed: HashSet<String> = context.allowed_commands.iter().cloned().collect();
-        let roots: Vec<&Path> = std::iter::once(&context.workspace_dir)
-            .chain(&context.extra_dirs)
-            .map(PathBuf::as_path)
-            .collect();
         !runs_without_asking(cmd, &allowed, &cwd, &roots)
     }
 
@@ -1696,43 +2131,58 @@ impl Tool for ShellTool {
             None => return Ok(ToolOutput::error("Missing 'command' parameter.")),
         };
 
-        let is_background = args
-            .get("is_background")
-            .or_else(|| args.get("isBackground"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let cancel_token = current_cancel_token();
+        if cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+            return Ok(ToolOutput::error("Command cancelled by user."));
+        }
 
+        let in_subagent = in_subagent_exec();
+        let is_background = !in_subagent
+            && args
+                .get("is_background")
+                .or_else(|| args.get("isBackground"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+        const SUBAGENT_DEFAULT_WAIT_MS: u64 = 60_000;
+        const SUBAGENT_MAX_WAIT_MS: u64 = 60_000;
         let wait_ms = if is_background {
             0
+        } else if in_subagent {
+            let requested = args.get("wait_ms_before_async")
+                .or_else(|| args.get("WaitMsBeforeAsync"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(SUBAGENT_DEFAULT_WAIT_MS);
+            requested.clamp(500, SUBAGENT_MAX_WAIT_MS)
         } else {
             let requested = args.get("wait_ms_before_async")
                 .or_else(|| args.get("WaitMsBeforeAsync"))
                 .and_then(|v| v.as_u64())
-                .unwrap_or(5000);
-            requested.min(15_000)
+                .unwrap_or(DEFAULT_WAIT_MS);
+            requested.min(MAX_WAIT_MS)
         };
 
-        let working_dir = if let Some(cwd_str) = args.get("cwd")
+        let working_dir = match args
+            .get("cwd")
             .or_else(|| args.get("Cwd"))
-            .and_then(|v| v.as_str()) {
-            let p = PathBuf::from(cwd_str);
-            if p.is_absolute() {
-                p
-            } else {
-                context.workspace_dir.join(p)
-            }
-        } else {
-            context.workspace_dir.clone()
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(cwd_str) => crate::fs_tools::resolve_path(&context.workspace_dir, cwd_str),
+            None => context.workspace_dir.clone(),
         };
 
-        let requires_sudo = command_requires_sudo(command_str);
-        let askpass_path = get_or_create_askpass_script();
-        let full_script = format!("{} {}", BASH_SHOPT_GUARD, command_str);
+        let shell_spec = detect_shell();
+        let requires_sudo = cfg!(unix) && command_requires_sudo(command_str);
+        let askpass_path = if requires_sudo {
+            Some(get_or_create_askpass_script())
+        } else {
+            None
+        };
 
-        let mut cmd = Command::new("bash");
-        cmd.arg("-c")
-            .arg(&full_script)
-            .current_dir(&working_dir)
+        let mut cmd = build_shell_command(command_str, shell_spec, cfg!(unix));
+        cmd.current_dir(&working_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1757,31 +2207,37 @@ impl Tool for ShellTool {
             }
         }
 
-        if requires_sudo {
-            cmd.env("SUDO_ASKPASS", &askpass_path);
-            // Stage the password in a 0600 file the askpass helper reads; never in an inheritable
-            // environment variable the spawned command could read and exfiltrate.
+        let mut staged_inv_dir: Option<PathBuf> = None;
+        if let Some(ref askpass_path) = askpass_path {
+            cmd.env("SUDO_ASKPASS", askpass_path);
+            // Stage the password in per-invocation 0600 one-time files the askpass helper reads;
+            // never in an inheritable environment variable containing the secret itself, and never
+            // in a single global path where parallel tool calls or compound sudo loops race.
             if let Some(ref pwd) = context.sudo_password {
-                if write_askpass_credential(pwd).is_none() {
-                    return Ok(ToolOutput::error(
-                        "Failed to stage the sudo password securely; aborting the privileged command."
-                            .to_string(),
-                    ));
+                match stage_askpass_invocation(pwd) {
+                    Some(dir) => {
+                        cmd.env("COREX_ASKPASS_DIR", &dir);
+                        staged_inv_dir = Some(dir);
+                    }
+                    None => {
+                        return Ok(ToolOutput::error(
+                            "Failed to stage the sudo password securely; aborting the privileged command."
+                                .to_string(),
+                        ));
+                    }
                 }
-            } else {
-                clean_askpass_credential();
             }
         }
 
-        struct AskpassGuard(bool);
+        struct AskpassGuard(Option<PathBuf>);
         impl Drop for AskpassGuard {
             fn drop(&mut self) {
-                if self.0 {
-                    clean_askpass_credential();
+                if let Some(ref dir) = self.0 {
+                    clean_askpass_invocation(dir);
                 }
             }
         }
-        let mut askpass_guard = AskpassGuard(requires_sudo);
+        let mut askpass_guard = AskpassGuard(staged_inv_dir.clone());
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -1793,6 +2249,9 @@ impl Tool for ShellTool {
         let is_running = Arc::new(Mutex::new(true));
         let finished_at = Arc::new(Mutex::new(None));
         let exit_code = Arc::new(Mutex::new(None));
+        let log_file: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+        let total_bytes_written = Arc::new(Mutex::new(0u64));
+        let last_output_at = Arc::new(Mutex::new(chrono::Utc::now()));
         let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<String>(32);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<std::process::ExitStatus>();
 
@@ -1802,8 +2261,36 @@ impl Tool for ShellTool {
 
         let buf_clone = output_buffer.clone();
         let running_clone = is_running.clone();
+        // Attach the background log file BEFORE spawning the reader task so early output never
+        // races ahead of `log_file` initialization and skews byte offsets.
+        if !in_subagent && wait_ms == 0 {
+            let path = crate::background::create_task_log_file(pid);
+            if let Ok(mut lf) = log_file.lock() {
+                *lf = Some(path);
+            }
+        }
+
+        // For subagent shells, a Drop guard ensures aborting the outer future (e.g. JoinSet::abort_all)
+        // reliably signals the reader task to terminate the child process group with SIGTERM -> SIGKILL.
+        let subagent_abort_token = in_subagent.then(tokio_util::sync::CancellationToken::new);
+        struct AbortOnDrop(Option<tokio_util::sync::CancellationToken>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(tok) = self.0.take() {
+                    tok.cancel();
+                }
+            }
+        }
+        let mut subagent_abort_guard = AbortOnDrop(subagent_abort_token.clone());
+
         let finished_at_clone = finished_at.clone();
         let exit_code_clone = exit_code.clone();
+        let log_file_clone = log_file.clone();
+        let total_bytes_clone = total_bytes_written.clone();
+        let last_output_clone = last_output_at.clone();
+        let is_background = Arc::new(Mutex::new(wait_ms == 0));
+        let is_bg_clone = is_background.clone();
+        let reader_abort_tok = subagent_abort_token.clone();
 
         tokio::spawn(async move {
             let mut reader_stdout = stdout;
@@ -1818,6 +2305,50 @@ impl Tool for ShellTool {
 
             loop {
                 tokio::select! {
+                    _ = async {
+                        if let Some(ref tok) = reader_abort_tok {
+                            tok.cancelled().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        #[cfg(unix)]
+                        if pid > 1 && pid != std::process::id() {
+                            let p = pid as i32;
+                            unsafe {
+                                libc::kill(-p, libc::SIGTERM);
+                                libc::kill(p, libc::SIGTERM);
+                            }
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(300),
+                                child.wait(),
+                            )
+                            .await;
+                            unsafe {
+                                libc::kill(-p, libc::SIGKILL);
+                                libc::kill(p, libc::SIGKILL);
+                            }
+                        }
+                        #[cfg(windows)]
+                        {
+                            let _ = std::process::Command::new("taskkill")
+                                .args(["/F", "/T", "/PID"])
+                                .arg(pid.to_string())
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status();
+                        }
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        if let Ok(mut r) = running_clone.lock() {
+                            *r = false;
+                        }
+                        if let Ok(mut fa) = finished_at_clone.lock() {
+                            *fa = Some(Utc::now());
+                        }
+                        break;
+                    }
                     res = async {
                         if let Some(ref mut r) = reader_stdout {
                             r.read(&mut chunk_out).await
@@ -1829,6 +2360,15 @@ impl Tool for ShellTool {
                             Ok(0) | Err(_) => reader_stdout = None,
                             Ok(n) => {
                                 let text = decode_chunk(&mut pending_out, &chunk_out[..n]);
+                                if let Some(path) = log_file_clone.lock().ok().and_then(|g| g.clone()) {
+                                    crate::background::append_task_log_file(&path, &text);
+                                }
+                                if let Ok(mut total) = total_bytes_clone.lock() {
+                                    *total += text.len() as u64;
+                                }
+                                if let Ok(mut ts) = last_output_clone.lock() {
+                                    *ts = chrono::Utc::now();
+                                }
                                 if let Ok(mut buf) = buf_clone.lock() {
                                     append_and_truncate_output(&mut buf, &text, 200_000);
                                 }
@@ -1846,6 +2386,15 @@ impl Tool for ShellTool {
                             Ok(0) | Err(_) => reader_stderr = None,
                             Ok(n) => {
                                 let text = decode_chunk(&mut pending_err, &chunk_err[..n]);
+                                if let Some(path) = log_file_clone.lock().ok().and_then(|g| g.clone()) {
+                                    crate::background::append_task_log_file(&path, &text);
+                                }
+                                if let Ok(mut total) = total_bytes_clone.lock() {
+                                    *total += text.len() as u64;
+                                }
+                                if let Ok(mut ts) = last_output_clone.lock() {
+                                    *ts = chrono::Utc::now();
+                                }
                                 if let Ok(mut buf) = buf_clone.lock() {
                                     append_and_truncate_output(&mut buf, &text, 200_000);
                                 }
@@ -1867,12 +2416,12 @@ impl Tool for ShellTool {
                     }
                     wait_res = child.wait() => {
                         // A child left in the background keeps the pipe open: never wait for EOF.
-                        // Drain both stdout and stderr concurrently so background grandchildren
-                        // do not stack 500ms + 500ms = 1000ms of sequential wait latency.
+                        // Drain both stdout and stderr concurrently with a tight 150ms cap so
+                        // background grandchildren never stall foreground completion.
                         let drain_out = async {
                             if let Some(ref mut r) = reader_stdout {
                                 let _ = tokio::time::timeout(
-                                    std::time::Duration::from_millis(500),
+                                    std::time::Duration::from_millis(150),
                                     r.take(200_000).read_to_end(&mut pending_out),
                                 )
                                 .await;
@@ -1881,7 +2430,7 @@ impl Tool for ShellTool {
                         let drain_err = async {
                             if let Some(ref mut r) = reader_stderr {
                                 let _ = tokio::time::timeout(
-                                    std::time::Duration::from_millis(500),
+                                    std::time::Duration::from_millis(150),
                                     r.take(200_000).read_to_end(&mut pending_err),
                                 )
                                 .await;
@@ -1891,26 +2440,47 @@ impl Tool for ShellTool {
                         for rest_bytes in [&pending_out, &pending_err] {
                             if !rest_bytes.is_empty() {
                                 let rest = String::from_utf8_lossy(rest_bytes);
+                                if let Some(path) = log_file_clone.lock().ok().and_then(|g| g.clone()) {
+                                    crate::background::append_task_log_file(&path, &rest);
+                                }
+                                if let Ok(mut total) = total_bytes_clone.lock() {
+                                    *total += rest.len() as u64;
+                                }
+                                if let Ok(mut ts) = last_output_clone.lock() {
+                                    *ts = chrono::Utc::now();
+                                }
                                 if let Ok(mut buf) = buf_clone.lock() {
                                     append_and_truncate_output(&mut buf, &rest, 200_000);
                                 }
                             }
                         }
 
+                        // Compact RAM buffer to 12 KB (matching TASK_DONE report tail budget) BEFORE
+                        // flipping `is_running` so `drain_unreported` observes a consistent tail.
+                        if log_file_clone.lock().ok().and_then(|g| g.clone()).is_some() {
+                            if let Ok(mut buf) = buf_clone.lock() {
+                                if buf.len() > 12_288 {
+                                    let tail = crate::background::trim_utf8_tail(&buf, 12_288).to_string();
+                                    *buf = tail;
+                                }
+                            }
+                        }
+
                         let status_val = wait_res.ok();
-                        // Publish the exit code *before* clearing the running flag. The TUI treats a
-                        // task as finished the moment `is_running` flips, so writing that flag first
-                        // would let it observe a finished task whose code is still empty: it would
-                        // report the task as merely "stopped" and skip the reactive wake-up.
                         let code = exit_code_of(status_val.as_ref());
                         if let Ok(mut ec) = exit_code_clone.lock() {
                             *ec = code;
                         }
+                        if let Ok(mut fa) = finished_at_clone.lock() {
+                            *fa = Some(Utc::now());
+                        }
                         if let Ok(mut r) = running_clone.lock() {
                             *r = false;
                         }
-                        if let Ok(mut fa) = finished_at_clone.lock() {
-                            *fa = Some(Utc::now());
+                        if !in_subagent && is_bg_clone.lock().map(|g| *g).unwrap_or(false) {
+                            if let Ok(m) = get_task_manager().lock() {
+                                m.persist_state();
+                            }
                         }
                         if let Some(tx) = done_tx_opt.take() {
                             if let Some(s) = status_val {
@@ -1930,46 +2500,91 @@ impl Tool for ShellTool {
                 }
             }
 
-            // The child has exited: drop the staged sudo password from disk so it cannot outlive
-            // the privileged command that needed it.
-            if requires_sudo {
-                clean_askpass_credential();
+            // The child has exited: drop this invocation's staged sudo tickets from disk so they
+            // cannot outlive the privileged command that needed them.
+            if let Some(ref dir) = staged_inv_dir {
+                clean_askpass_invocation(dir);
             }
         });
 
-        // Register with TaskManager
-        let is_background = Arc::new(Mutex::new(wait_ms == 0));
         let mgr = get_task_manager();
-        if let Ok(mut m) = mgr.lock() {
-            m.register(
-                pid,
-                command_str.to_string(),
-                output_buffer.clone(),
-                is_running.clone(),
-                finished_at.clone(),
-                exit_code.clone(),
-                is_background.clone(),
-                Some(stdin_tx),
-            );
+        if !in_subagent {
+            if let Ok(mut m) = mgr.lock() {
+                m.register_with_tracking(
+                    pid,
+                    command_str.to_string(),
+                    output_buffer.clone(),
+                    is_running.clone(),
+                    finished_at.clone(),
+                    exit_code.clone(),
+                    is_background.clone(),
+                    Some(stdin_tx),
+                    log_file.clone(),
+                    total_bytes_written.clone(),
+                    last_output_at.clone(),
+                );
+                if wait_ms == 0 {
+                    m.persist_state();
+                }
+            }
         }
 
         if wait_ms == 0 {
-            askpass_guard.0 = false;
+            askpass_guard.0 = None;
+            let log_hint = log_file
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|p| format!("\nLog file: {}", p.display())))
+                .unwrap_or_default();
             return Ok(ToolOutput::success_with_summary(
                 format!(
                     "[BACKGROUND TASK LAUNCHED]\n\
                      Task ID (PID): {}\n\
                      Command: {}\n\
-                     Status: RUNNING in background.\n\
-                     Use 'manage_task' (action: 'status' | 'kill' | 'send_input') or '/tasks' to monitor.",
-                    pid, command_str
+                     Status: RUNNING in background.{}\n\
+                     Use 'manage_task' (action: 'status' | 'kill' | 'send_input' | 'snapshot') or '/tasks' to monitor.",
+                    pid, command_str, log_hint
                 ),
                 format!("Background PID: {}", pid),
             ));
         }
 
-        match tokio::time::timeout(std::time::Duration::from_millis(wait_ms), done_rx).await {
+        let wait_outcome = {
+            let sleep = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
+            tokio::pin!(sleep);
+            match cancel_token {
+                Some(ref token) => {
+                    tokio::select! {
+                        res = done_rx => Some(Ok(res)),
+                        _ = &mut sleep => Some(Err(())),
+                        _ = token.cancelled() => None,
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        res = done_rx => Some(Ok(res)),
+                        _ = &mut sleep => Some(Err(())),
+                    }
+                }
+            }
+        };
+
+        let Some(timeout_res) = wait_outcome else {
+            // Cancelled by user (Esc): kill the process group immediately and suppress any
+            // background promotion or delayed completion notice.
+            if !in_subagent {
+                if let Ok(mut m) = mgr.lock() {
+                    m.cancel_and_kill(pid);
+                }
+            } else if let Some(tok) = subagent_abort_guard.0.take() {
+                tok.cancel();
+            }
+            return Ok(ToolOutput::error("Command cancelled by user."));
+        };
+
+        match timeout_res {
             Ok(Ok(status)) => {
+                subagent_abort_guard.0 = None;
                 let output = output_buffer.lock().map(|b| b.clone()).unwrap_or_default();
                 let display_output = if output.trim().is_empty() {
                     "(Command completed with no output)".to_string()
@@ -1985,6 +2600,7 @@ impl Tool for ShellTool {
                 }
             }
             Ok(Err(_)) => {
+                subagent_abort_guard.0 = None;
                 let output = output_buffer.lock().map(|b| b.clone()).unwrap_or_default();
                 let code = exit_code.lock().ok().and_then(|c| *c).unwrap_or(-1);
                 if code == 0 {
@@ -1994,9 +2610,52 @@ impl Tool for ShellTool {
                 }
             }
             Err(_) => {
-                askpass_guard.0 = false;
+                // Guard against boundary race: if the child exited right as the timeout fired,
+                // return its synchronous output instead of promoting a dead process to a background task.
+                let still_running = is_running.lock().map(|r| *r).unwrap_or(true);
+                if !still_running {
+                    subagent_abort_guard.0 = None;
+                    let output = output_buffer.lock().map(|b| b.clone()).unwrap_or_default();
+                    let display_output = if output.trim().is_empty() {
+                        "(Command completed with no output)".to_string()
+                    } else {
+                        output
+                    };
+                    let code = exit_code.lock().ok().and_then(|c| *c).unwrap_or(0);
+                    return if code == 0 {
+                        Ok(ToolOutput::success(display_output))
+                    } else {
+                        Ok(ToolOutput::error(format!(
+                            "Command exited with status code {}:\n{}",
+                            code, display_output
+                        )))
+                    };
+                }
+                if in_subagent {
+                    if let Some(tok) = subagent_abort_guard.0.take() {
+                        tok.cancel();
+                    }
+                    let partial = output_buffer.lock().map(|b| b.clone()).unwrap_or_default();
+                    let snippet = crate::background::truncate_task_log_output(&partial, 4_000, None);
+                    return Ok(ToolOutput::error(format!(
+                        "Subagent command timed out after {}ms and was terminated.\nPartial output:\n{}",
+                        wait_ms,
+                        if snippet.trim().is_empty() { "(no output)" } else { &snippet }
+                    )));
+                }
+                askpass_guard.0 = None;
                 if let Ok(mut bg) = is_background.lock() {
                     *bg = true;
+                }
+                let promoted_log = crate::background::create_task_log_file(pid);
+                if let Ok(mut lf) = log_file.lock() {
+                    if let Ok(buf) = output_buffer.lock() {
+                        crate::background::append_task_log_file(&promoted_log, &buf);
+                    }
+                    *lf = Some(promoted_log.clone());
+                }
+                if let Ok(m) = mgr.lock() {
+                    m.persist_state();
                 }
                 let partial_output = output_buffer.lock().map(|b| b.clone()).unwrap_or_default();
                 let snippet = if partial_output.trim().is_empty() {
@@ -2017,9 +2676,10 @@ impl Tool for ShellTool {
                          Task ID (PID): {}\n\
                          Command: {}\n\
                          Status: RUNNING\n\
+                         Log file: {}\n\
                          Recent output:\n{}\n\n\
-                         Use tool 'manage_task' (action: 'status' | 'kill' | 'send_input') or '/tasks' to manage.",
-                        wait_ms, pid, command_str, snippet
+                         Use tool 'manage_task' (action: 'status' | 'kill' | 'send_input' | 'snapshot') or '/tasks' to manage.",
+                        wait_ms, pid, command_str, promoted_log.display(), snippet
                     ),
                     format!("Sent to background: PID {}", pid),
                 ))
@@ -2035,12 +2695,20 @@ mod tests {
     /// and a clean `exit 3` distinguishable — the exact distinction the old hardcoded `137` lost.
     #[test]
     fn test_exit_code_of_uses_128_plus_signal() {
+        #[cfg(unix)]
         fn status_of(script: &str) -> std::process::ExitStatus {
             std::process::Command::new("sh")
                 .arg("-c")
                 .arg(script)
                 .status()
                 .expect("failed to spawn sh")
+        }
+        #[cfg(windows)]
+        fn status_of(script: &str) -> std::process::ExitStatus {
+            std::process::Command::new("cmd")
+                .args(["/D", "/C", script])
+                .status()
+                .expect("failed to spawn cmd")
         }
 
         assert_eq!(super::exit_code_of(None), None);
@@ -2059,6 +2727,40 @@ mod tests {
                 "SIGKILL must surface as 137"
             );
         }
+    }
+
+    #[test]
+    fn test_windows_shell_command_builder_and_powershell_policy() {
+        let pwsh = ShellSpec {
+            kind: ShellKind::PowerShell7,
+            program: PathBuf::from("pwsh.exe"),
+            display_name: "PowerShell 7 (pwsh)",
+        };
+        let cmd = build_shell_command("Get-ChildItem", &pwsh, false);
+        let args: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[0], "-NoLogo");
+        assert_eq!(args[1], "-NoProfile");
+        assert_eq!(args[2], "-NonInteractive");
+        assert_eq!(args[3], "-Command");
+        assert!(args[4].contains("UTF8Encoding") && args[4].ends_with("Get-ChildItem"));
+
+        let cmd_exe = ShellSpec {
+            kind: ShellKind::Cmd,
+            program: PathBuf::from("cmd.exe"),
+            display_name: "cmd.exe",
+        };
+        let c = build_shell_command("dir", &cmd_exe, false);
+        let c_args: Vec<String> = c.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(c_args, vec!["/D", "/C", "dir"]);
+
+        // Read-only PowerShell & Windows commands are auto-approved; mutating ones require approval.
+        assert!(is_known_safe_command("Get-ChildItem src"));
+        assert!(is_known_safe_command("get-process"));
+        assert!(is_known_safe_command("systeminfo"));
+        assert!(!is_known_safe_command("Remove-Item -Recurse -Force build"));
+        assert!(!is_known_safe_command("Invoke-WebRequest https://example.com"));
+        assert!(!is_known_safe_command("Get-Content ~/.ssh/id_rsa"));
+        assert!(!is_known_safe_command("Set-Content foo.txt bar"));
     }
 
     use super::*;
@@ -2657,8 +3359,39 @@ mod tests {
     #[test]
     fn test_wait_ms_cap_logic() {
         let requested = 200_000u64;
-        let effective = requested.min(15_000);
-        assert_eq!(effective, 15_000);
+        let effective = requested.min(MAX_WAIT_MS);
+        assert_eq!(effective, 10_000);
+        assert_eq!(DEFAULT_WAIT_MS, 10_000);
+    }
+
+    #[tokio::test]
+    async fn shell_command_cancelled_by_token_stops_without_backgrounding() {
+        let tool = ShellTool;
+        let ctx = ToolContext {
+            workspace_dir: std::env::temp_dir(),
+            yolo_mode: true,
+            yolo_all: true,
+            sudo_password: None,
+            allowed_commands: vec![],
+            extra_dirs: vec![],
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        let trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            trigger.cancel();
+        });
+        let start = std::time::Instant::now();
+        let res = TOOL_CANCEL_TOKEN
+            .scope(
+                token,
+                tool.execute(json!({ "command": "sleep 20", "wait_ms_before_async": 5000 }), &ctx),
+            )
+            .await
+            .unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "cancel must return promptly");
+        assert!(res.is_error, "cancelled command must return an error output");
+        assert!(res.output.contains("cancelled"), "{}", res.output);
     }
 
     #[test]
@@ -2793,9 +3526,44 @@ mod tests {
         let script_path = get_or_create_askpass_script();
         let script = fs::read_to_string(&script_path).unwrap();
         assert!(
-            script.contains("rm -f \"$CRED\""),
-            "askpass.sh must unlink $CRED immediately after reading it"
+            script.contains("mv \"$CRED\" \"$CLAIMED\"") && script.contains("rm -f \"$CLAIMED\""),
+            "askpass.sh must atomically claim and unlink the credential file immediately after reading it"
         );
+    }
+
+    #[test]
+    fn interactive_top_and_zless_are_gated_while_batch_top_is_safe() {
+        assert!(!is_known_safe_command("top"));
+        assert!(!is_known_safe_command("top -b"));
+        assert!(!is_known_safe_command("zless app.log.gz"));
+        assert!(is_known_safe_command("top -b -n 1"));
+        assert!(is_known_safe_command("top -bn1"));
+    }
+
+    #[test]
+    fn parallel_askpass_invocations_do_not_race_and_support_loops() {
+        let script_path = get_or_create_askpass_script();
+        let inv_a = stage_askpass_invocation("pw-alpha").expect("stage A");
+        let inv_b = stage_askpass_invocation("pw-beta").expect("stage B");
+
+        for _ in 0..3 {
+            let out_a = std::process::Command::new(&script_path)
+                .env("COREX_ASKPASS_DIR", &inv_a)
+                .output()
+                .unwrap();
+            assert!(out_a.status.success());
+            assert_eq!(String::from_utf8_lossy(&out_a.stdout), "pw-alpha");
+        }
+        let out_b = std::process::Command::new(&script_path)
+            .env("COREX_ASKPASS_DIR", &inv_b)
+            .output()
+            .unwrap();
+        assert!(out_b.status.success());
+        assert_eq!(String::from_utf8_lossy(&out_b.stdout), "pw-beta");
+
+        clean_askpass_invocation(&inv_a);
+        clean_askpass_invocation(&inv_b);
+        assert!(!inv_a.exists() && !inv_b.exists());
     }
 }
 

@@ -1,11 +1,21 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::theme::Theme;
+
 /// Solid, static satin-gray style for the geometric "C" emblem (see [`emblem`]).
 fn chevron_style() -> Style {
     Style::default()
         .fg(Color::Rgb(155, 165, 178))
         .add_modifier(Modifier::BOLD)
+}
+
+fn chevron_style_for(theme: &Theme) -> Style {
+    if theme.text_on_selected == Color::Black {
+        Style::default().fg(theme.muted).add_modifier(Modifier::BOLD)
+    } else {
+        chevron_style()
+    }
 }
 
 /// The two rows of the "C" emblem, in the glyphs this terminal draws as a solid shape.
@@ -140,24 +150,43 @@ pub fn render_gradient_logo_adaptive(
     update_notice: Option<&str>,
     max_width: usize,
 ) -> Vec<Line<'static>> {
+    render_gradient_logo_themed(
+        version,
+        model,
+        authenticated,
+        local_mode,
+        update_notice,
+        max_width,
+        &Theme::dark(),
+    )
+}
+
+pub fn render_gradient_logo_themed(
+    version: &str,
+    model: &str,
+    authenticated: bool,
+    local_mode: bool,
+    update_notice: Option<&str>,
+    max_width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
     // Top padding line
     lines.push(Line::from(""));
 
-    // Subtle, cohesive palette with muted contrast
-    let cyan = Color::Rgb(130, 185, 215);           // Soft tranquil arctic mist
-    let muted_gray = BANNER_MUTED;
-    let sep_gray = Color::Rgb(85, 93, 105);         // Discreet separator dots
+    let cyan = theme.accent_cyan;
+    let muted_gray = theme.muted;
+    let sep_gray = theme.border_dim;
 
     let engine_mode = if local_mode { " (Local)" } else { "" };
     let is_compact = max_width < 65;
 
-    let chevron = chevron_style();
+    let chevron = chevron_style_for(theme);
     let (emblem_top, emblem_bottom) = emblem();
 
     let muted = Style::default().fg(muted_gray);
-    let local_tag = || Span::styled(engine_mode, Style::default().fg(Color::Rgb(110, 190, 160)));
+    let local_tag = || Span::styled(engine_mode, Style::default().fg(theme.success));
     let title = vec![
         Span::styled("Corex", Style::default().fg(Color::Reset).add_modifier(Modifier::BOLD)),
         Span::styled(format!(" v{}", version), muted),
@@ -184,12 +213,12 @@ pub fn render_gradient_logo_adaptive(
     if let Some(newer) = update_notice {
         if is_compact {
             lines.push(Line::from(vec![
-                Span::styled("  Update: ", Style::default().fg(Color::Rgb(220, 180, 80)).add_modifier(Modifier::BOLD)),
+                Span::styled("  Update: ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
                 Span::styled(format!("v{} → v{} ", version, newer), Style::default().fg(cyan).add_modifier(Modifier::BOLD)),
             ]));
         } else {
             lines.push(Line::from(vec![
-                Span::styled("  Update available: ", Style::default().fg(Color::Rgb(220, 180, 80)).add_modifier(Modifier::BOLD)),
+                Span::styled("  Update available: ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
                 Span::styled(format!("v{} → v{} ", version, newer), Style::default().fg(cyan).add_modifier(Modifier::BOLD)),
                 Span::styled("(run 'cx update' or update your terminal)", Style::default().fg(muted_gray)),
             ]));

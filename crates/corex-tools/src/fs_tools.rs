@@ -228,18 +228,42 @@ pub fn read_path_needs_confirmation(
     !context.allowed_commands.iter().any(|c| c == tool_name)
 }
 
-/// Resolves a file path: expands `~/` to the user home directory,
+/// Extracts the file path argument from a tool call, accepting `file_path`, `path`, or `file`
+/// identically in both confirmation checks and execution so cross-harness models never fail or
+/// diverge on parameter naming.
+pub fn file_path_arg(args: &serde_json::Value) -> Option<&str> {
+    ["file_path", "path", "file"]
+        .into_iter()
+        .find_map(|k| args.get(k).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
+}
+
+/// Extracts the directory path argument from a tool call, accepting `dir_path`, `path`,
+/// `directory`, or `dir` identically in both confirmation checks and execution.
+pub fn dir_path_arg(args: &serde_json::Value) -> Option<&str> {
+    ["dir_path", "path", "directory", "dir"]
+        .into_iter()
+        .find_map(|k| args.get(k).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
+}
+
+/// Resolves a file path: expands `~` or `~/...` to the user home directory,
 /// preserves absolute paths, joins relative paths with the workspace directory,
 /// and normalizes `.` / `..` components.
 pub fn resolve_path(workspace: &Path, rel: &str) -> PathBuf {
-    let raw = if let Some(stripped) = rel.strip_prefix("~/") {
+    let trimmed = rel.trim();
+    let raw = if trimmed == "~" {
+        if let Some(base) = directories::BaseDirs::new() {
+            base.home_dir().to_path_buf()
+        } else {
+            PathBuf::from(trimmed)
+        }
+    } else if let Some(stripped) = trimmed.strip_prefix("~/") {
         if let Some(base) = directories::BaseDirs::new() {
             base.home_dir().join(stripped)
         } else {
-            PathBuf::from(rel)
+            PathBuf::from(trimmed)
         }
     } else {
-        let p = Path::new(rel);
+        let p = Path::new(trimmed);
         if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -247,6 +271,47 @@ pub fn resolve_path(workspace: &Path, rel: &str) -> PathBuf {
         }
     };
     clean_lexical_path(&raw)
+}
+
+/// Normalizes a `glob` call's `(optional_dir_path, pattern)`: if no explicit directory was given
+/// and `pattern` starts with `~`, `~/`, or `/`, expands `~` and splits off the static directory
+/// prefix before the first glob metacharacter (`*`, `?`, `[`) so both confirmation checks and
+/// `WalkBuilder` operate on the real target directory.
+pub(crate) fn effective_glob_target(args: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let explicit_dir = dir_path_arg(args)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(raw_pattern) = args.get("pattern").and_then(|v| v.as_str()).map(str::trim) else {
+        return (explicit_dir, None);
+    };
+    let expanded_pattern = if raw_pattern == "~" {
+        directories::BaseDirs::new()
+            .map(|b| b.home_dir().to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw_pattern.to_string())
+    } else if let Some(stripped) = raw_pattern.strip_prefix("~/") {
+        directories::BaseDirs::new()
+            .map(|b| b.home_dir().join(stripped).to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw_pattern.to_string())
+    } else {
+        raw_pattern.to_string()
+    };
+
+    if explicit_dir.is_none() && expanded_pattern.starts_with('/') {
+        let meta_pos = expanded_pattern.find(['*', '?', '[']).unwrap_or(expanded_pattern.len());
+        let prefix_slice = &expanded_pattern[..meta_pos];
+        if let Some(slash_idx) = prefix_slice.rfind('/') {
+            let dir_part = if slash_idx == 0 {
+                "/".to_string()
+            } else {
+                expanded_pattern[..slash_idx].to_string()
+            };
+            let rest = expanded_pattern[slash_idx + 1..].to_string();
+            let sub_pat = if rest.is_empty() { "*".to_string() } else { rest };
+            return (Some(dir_part), Some(sub_pat));
+        }
+    }
+    (explicit_dir, Some(expanded_pattern))
 }
 
 /// Detects if a file is binary by inspecting the first 1024 bytes for null bytes.
@@ -443,11 +508,7 @@ impl Tool for ReadFileTool {
     }
 
     fn needs_confirmation(&self, args: &serde_json::Value, context: &ToolContext) -> bool {
-        read_path_needs_confirmation(
-            self.name(),
-            args.get("file_path").and_then(|v| v.as_str()),
-            context,
-        )
+        read_path_needs_confirmation(self.name(), file_path_arg(args), context)
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -480,9 +541,9 @@ impl Tool for ReadFileTool {
     }
 
     async fn execute(&self, args: serde_json::Value, context: &ToolContext) -> Result<ToolOutput> {
-        let rel_path = match args.get("file_path").and_then(|v| v.as_str()) {
-            Some(p) => p,
-            None => return Ok(ToolOutput::error("Missing 'file_path' argument.")),
+        let rel_path = match file_path_arg(&args) {
+            Some(p) if !p.trim().is_empty() => p,
+            _ => return Ok(ToolOutput::error("Missing 'file_path' argument.")),
         };
 
         let path = resolve_path(&context.workspace_dir, rel_path);
@@ -673,11 +734,7 @@ impl Tool for ReadImageTool {
     }
 
     fn needs_confirmation(&self, args: &serde_json::Value, context: &ToolContext) -> bool {
-        read_path_needs_confirmation(
-            self.name(),
-            args.get("file_path").and_then(|v| v.as_str()),
-            context,
-        )
+        read_path_needs_confirmation(self.name(), file_path_arg(args), context)
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -696,7 +753,7 @@ impl Tool for ReadImageTool {
     async fn execute(&self, args: serde_json::Value, context: &ToolContext) -> Result<ToolOutput> {
         use base64::Engine;
 
-        let rel_path = match args.get("file_path").and_then(|v| v.as_str()) {
+        let rel_path = match file_path_arg(&args) {
             Some(p) if !p.trim().is_empty() => p,
             _ => return Ok(ToolOutput::error("Missing 'file_path' argument.")),
         };
@@ -779,7 +836,7 @@ impl Tool for WriteFileTool {
     }
 
     fn needs_confirmation(&self, args: &serde_json::Value, context: &ToolContext) -> bool {
-        if let Some(rel) = args.get("file_path").and_then(|v| v.as_str()) {
+        if let Some(rel) = file_path_arg(args) {
             let path = resolve_path(&context.workspace_dir, rel);
             // Refused when it runs, so asking first would be pointless.
             if is_sensitive_system_path(&path) || is_protected_write_path(&path) {
@@ -793,7 +850,7 @@ impl Tool for WriteFileTool {
     }
 
     fn format_diff(&self, args: &serde_json::Value, workspace: &Path) -> Option<String> {
-        let rel_path = args.get("file_path")?.as_str()?;
+        let rel_path = file_path_arg(args)?;
         let new_content = args.get("content")?.as_str()?;
         let path = resolve_path(workspace, rel_path);
 
@@ -813,9 +870,9 @@ impl Tool for WriteFileTool {
     }
 
     async fn execute(&self, args: serde_json::Value, context: &ToolContext) -> Result<ToolOutput> {
-        let rel_path = match args.get("file_path").and_then(|v| v.as_str()) {
-            Some(p) => p,
-            None => return Ok(ToolOutput::error("Missing 'file_path' argument.")),
+        let rel_path = match file_path_arg(&args) {
+            Some(p) if !p.trim().is_empty() => p,
+            _ => return Ok(ToolOutput::error("Missing 'file_path' argument.")),
         };
         let content = match args.get("content").and_then(|v| v.as_str()) {
             Some(c) => c,
@@ -1017,7 +1074,7 @@ impl Tool for EditTool {
     }
 
     fn needs_confirmation(&self, args: &serde_json::Value, context: &ToolContext) -> bool {
-        if let Some(rel) = args.get("file_path").and_then(|v| v.as_str()) {
+        if let Some(rel) = file_path_arg(args) {
             let path = resolve_path(&context.workspace_dir, rel);
             // Refused when it runs, so asking first would be pointless.
             if is_sensitive_system_path(&path) || is_protected_write_path(&path) {
@@ -1031,7 +1088,7 @@ impl Tool for EditTool {
     }
 
     fn format_diff(&self, args: &serde_json::Value, workspace: &Path) -> Option<String> {
-        let rel_path = args.get("file_path")?.as_str()?;
+        let rel_path = file_path_arg(args)?;
         let old_str = args.get("old_string")?.as_str()?;
         let new_str = args.get("new_string")?.as_str()?;
         let allow_multiple = args.get("allow_multiple").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1068,9 +1125,9 @@ impl Tool for EditTool {
     }
 
     async fn execute(&self, args: serde_json::Value, context: &ToolContext) -> Result<ToolOutput> {
-        let rel_path = match args.get("file_path").and_then(|v| v.as_str()) {
-            Some(p) => p,
-            None => return Ok(ToolOutput::error("Missing 'file_path' argument.")),
+        let rel_path = match file_path_arg(&args) {
+            Some(p) if !p.trim().is_empty() => p,
+            _ => return Ok(ToolOutput::error("Missing 'file_path' argument.")),
         };
         let old_string = match args.get("old_string").and_then(|v| v.as_str()) {
             Some(s) => s,
@@ -1333,11 +1390,8 @@ impl Tool for GlobTool {
     }
 
     fn needs_confirmation(&self, args: &serde_json::Value, context: &ToolContext) -> bool {
-        read_path_needs_confirmation(
-            self.name(),
-            args.get("dir_path").and_then(|v| v.as_str()),
-            context,
-        )
+        let (dir, _) = effective_glob_target(args);
+        read_path_needs_confirmation(self.name(), dir.as_deref(), context)
     }
 
     fn description(&self) -> &'static str {
@@ -1362,14 +1416,14 @@ impl Tool for GlobTool {
     }
 
     async fn execute(&self, args: serde_json::Value, context: &ToolContext) -> Result<ToolOutput> {
-        let pattern_str = match args.get("pattern").and_then(|v| v.as_str()) {
+        let (eff_dir, eff_pattern) = effective_glob_target(&args);
+        let pattern_str = match eff_pattern.as_deref().filter(|s| !s.is_empty()) {
             Some(p) => p,
             None => return Ok(ToolOutput::error("Missing 'pattern' argument.")),
         };
 
-        let root_dir = args
-            .get("dir_path")
-            .and_then(|v| v.as_str())
+        let root_dir = eff_dir
+            .as_deref()
             .map(|p| resolve_path(&context.workspace_dir, p))
             .unwrap_or_else(|| context.workspace_dir.clone());
 
@@ -1515,11 +1569,7 @@ impl Tool for LsTool {
     }
 
     fn needs_confirmation(&self, args: &serde_json::Value, context: &ToolContext) -> bool {
-        read_path_needs_confirmation(
-            self.name(),
-            args.get("dir_path").and_then(|v| v.as_str()),
-            context,
-        )
+        read_path_needs_confirmation(self.name(), dir_path_arg(args), context)
     }
 
     fn description(&self) -> &'static str {
@@ -1539,7 +1589,7 @@ impl Tool for LsTool {
     }
 
     async fn execute(&self, args: serde_json::Value, context: &ToolContext) -> Result<ToolOutput> {
-        let rel_path = args.get("dir_path").and_then(|v| v.as_str()).unwrap_or(".");
+        let rel_path = dir_path_arg(&args).unwrap_or(".");
         let path = resolve_path(&context.workspace_dir, rel_path);
 
         if is_sensitive_system_path(&path) {
@@ -2403,6 +2453,41 @@ mod tests {
         // Other files outside the workspace still need it.
         assert!(ReadFileTool.needs_confirmation(&json!({ "file_path": "/etc/hostname" }), &ctx));
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn bare_tilde_and_path_aliases_work_and_keep_confirmation_parity() {
+        let (ws, ctx) = observed_ctx("tilde_aliases");
+        fs::write(ws.join("sample.txt"), "HELLO_PATH_ALIAS\n").unwrap();
+
+        if let Some(base) = directories::BaseDirs::new() {
+            assert_eq!(resolve_path(&ws, "~"), clean_lexical_path(base.home_dir()));
+            assert_eq!(
+                resolve_path(&ws, "~/.config/niri"),
+                clean_lexical_path(&base.home_dir().join(".config/niri"))
+            );
+        }
+
+        // Cross-harness `"path"` alias works identically for execution and confirmation.
+        let out = ReadFileTool
+            .execute(json!({ "path": "sample.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error && out.output.contains("HELLO_PATH_ALIAS"), "{}", out.output);
+        assert!(
+            ReadFileTool.needs_confirmation(&json!({ "path": "/etc/hostname" }), &ctx),
+            "`path` outside workspace must still require confirmation"
+        );
+        assert!(
+            LsTool.needs_confirmation(&json!({ "path": "/etc" }), &ctx),
+            "`path` on list_directory outside workspace must require confirmation"
+        );
+        assert!(
+            GlobTool.needs_confirmation(&json!({ "pattern": "/etc/*.conf" }), &ctx),
+            "path-prefixed glob outside workspace must require confirmation"
+        );
+
         let _ = fs::remove_dir_all(&ws);
     }
 }

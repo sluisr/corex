@@ -108,6 +108,45 @@ pub fn notify_user(out: &mut impl Write, title: &str, body: &str) {
                 .status();
         });
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let escape_xml = |s: &str, max: usize| -> String {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(max)
+                .flat_map(|c| match c {
+                    '&' => "&amp;".chars().collect::<Vec<_>>(),
+                    '<' => "&lt;".chars().collect(),
+                    '>' => "&gt;".chars().collect(),
+                    '"' => "&quot;".chars().collect(),
+                    '\'' => "&apos;".chars().collect(),
+                    _ => vec![c],
+                })
+                .collect()
+        };
+        let t = escape_xml(title, 80);
+        let b = escape_xml(body, 160);
+        std::thread::spawn(move || {
+            let script = format!(
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+                 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
+                 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+                 $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{t}</text><text id=\"2\">{b}</text></binding></visual></toast>'); \
+                 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Corex').Show($toast)"
+            );
+            let _ = std::process::Command::new("powershell.exe")
+                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+    }
 }
 
 /// Restores the terminal to its standard state by disabling raw mode,

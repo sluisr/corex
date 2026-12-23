@@ -4,7 +4,7 @@ description: >-
   Use this skill when the user asks about Corex slash commands, what commands
   are available inside the TUI, how to use a specific command like /model,
   /chat, /resume, /stats, /yolo, /fim, /web, /local, /plan, /compress,
-  /compact, /memory, /rewind, /prefix, /tasks, /mcp, /balance, /wallet,
+  /compact, /memory, /rewind, /prefix, /tasks, /agents, /mcp, /balance, /wallet,
   /save, /export, /update, /info, /clear, /help, /quit. Also activate for questions
   like 'what can I type with /', 'list commands', 'how do I switch model',
   'how do I check balance', 'how do I resume a session', 'how to compress context'.
@@ -29,6 +29,7 @@ Inside the interactive TUI (`cx`), type `/` to trigger the command autocomplete 
 |`/new` | Shortcut for `/chat new` |
 |`/resume [tag\|id]` | Shortcut to resume the last or a specific session |
 |`/save <tag>` | Save a checkpoint of the current conversation |
+|`/fork [tag]` | Fork this conversation into an independent branch without modifying the original |
 |`/export [md\|txt\|html] [full] [path]` | Save the chat as Markdown, text or HTML (print the HTML to PDF) to `~/.corex/exports/<project>/`, or to `exports_dir` when set |
 |`/rewind` | Pick a past message and rewind the conversation, revert the agent's file edits since then, or both |
 
@@ -51,6 +52,7 @@ cx -l                          # Short alias for --list-sessions
 
 Available flagship DeepSeek models inside `/model`:
 - **`deepseek-flash`** — DeepSeek V4.1 Flash (522B MoE, 1M context, native vision, default)
+- **`deepseek-v4.1-flash-1214`** — DeepSeek V4.1 Flash-1214 (latest Flash snapshot)
 - **`deepseek-v4.1-flash-1017`** — DeepSeek V4.1 Flash-1017 (wish-driven programming, faster task completion)
 - **`deepseek-v4-pro`** — DeepSeek V4 Pro (deep CoT reasoning / Thinking mode)
 
@@ -82,6 +84,8 @@ You can also launch directly into Fleet mode from the CLI via `cxs` (or `cx flee
 
 |Command | Description |
 |:--- | :--- |
+|`/btw <question>` | Ask an ephemeral side question using the conversation context without adding it to history or breaking the KV cache |
+|`/btw copy` | Copy the last `/btw` answer to the clipboard |
 |`/compact` | Compact history into a structured memory block to save tokens (alias: `/compress`) |
 |`/memory` / `/memory list` | List the instruction files loaded into the prompt (`SYSTEM.md`, `COREX.md`, `AGENTS.md`, `DEEPSEEK.md`), in order, with size and truncation |
 |`/memory show` | Show the exact memory block the model receives |
@@ -167,6 +171,12 @@ cx fetch "https://news.ycombinator.com"
 |`/tasks status <pid>` | Show status of a specific background task |
 |`/tasks kill <pid>` | Kill a background task |
 |`/tasks send <pid> <input>` | Send stdin input to a running background task |
+|`/agents` | Open the live subagents panel (aliases: `/agent`, `/subagents`): shows every running and finished subagent, its role, `R/O`/`R/W` mode, turn, elapsed time, live current action and recent steps/output. `↑↓` select, `Enter` posts details, `k` cancels, `m` sends an inbox message, `a` filters active only, `Esc` closes |
+|`/agents list` | Print running and recent subagents into the chat |
+|`/agents status <id\|#n>` | Show full details, recent steps and output of a subagent |
+|`/agents cancel <id\|all>` | Cancel one running subagent or all active subagents |
+|`/agents send <id> <msg>` | Queue an inbox message for a running subagent |
+|`/agents defs` | List custom defined subagent templates |
 
 Enable YOLO from CLI:
 ```bash
@@ -195,9 +205,10 @@ cx --yolo-all    # YOLO All
 |:--- | :--- |
 |`/info` | Version, author credits, official links, and session telemetry (aliases: `/about`, `/author`, `/credits`) |
 |`/update` | Check for updates, or apply in-place atomically (`/update apply` / `/update force`) |
-|`/mouse` | Toggle mouse capture (also F2). On by default, so the wheel always scrolls the chat and Up/Down always browse sent messages; Shift+drag keeps the terminal's own selection. Off, the terminal handles the mouse and the wheel no longer scrolls Corex |
+|`/mouse` | Toggle mouse capture (also F2). Off by default outside tmux so the terminal emulator handles selection and copy natively (with clean line endings); on by default inside tmux and Termux so the wheel scrolls the chat. `COREX_MOUSE=1` or `0` overrides the default |
 |`/keyboard` | Termux / Android: pause mouse reporting for a few seconds so the next tap raises the soft keyboard |
 |`/help` | Show keyboard shortcuts and command list |
+|`/settings` | Open the tabbed settings panel (Display presets, logs, diffs, thinking, context limits, alerts; alias: `/config`) |
 |`/logs` | Expand / collapse every tool log and command, same as `Ctrl+O` |
 |`/clear` | Clear the terminal conversation view |
 |`/quit` | Exit the session (saves state for later resumption) |
@@ -243,7 +254,7 @@ cx --yolo-all    # YOLO All
 ### What the screen shows
 - The banner shows the version, the model and, on its third line, the workspace folder.
 - The status bar starts with the mode: `edits`, `plan`, `auto` (yellow, guarded auto-approve) or `auto` in red (approves everything), followed by the workspace folder's name (hidden first on narrow screens). A grey `logs` means `Ctrl+O` expanded every log.
-- On the right, `ctx N%` is how much of the model's context window the conversation uses; it turns yellow once past the auto-compact limit. Then the model, temperature and reasoning level. `/memory` lists the instruction files loaded.
+- On the right, `ctx N%` is how much of the model's context window the conversation uses; it turns yellow once past the auto-compact limit. When DeepSeek is active, a colored dot next to the model name shows off-peak (`●` green, 50% off) vs peak (`●` red, Mon–Fri 01:00–04:00 & 06:00–10:00 UTC). Then the model, temperature and reasoning level. `/memory` lists the instruction files loaded.
 - `/model` and `/resume` take the composer's place and hide the status bar while open.
 
 ### Fleet split view

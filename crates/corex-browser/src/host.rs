@@ -1,7 +1,7 @@
 //! Native Messaging host. The browser launches it for the Corex extension; it relays frames between
 //! the extension (stdio) and Corex (a private unix socket), so no ports and no pairing are involved.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -9,7 +9,10 @@ use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixListener;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -54,17 +57,37 @@ pub(crate) fn append_host_log(message: &str) {
 struct Router {
     clients: HashMap<u64, mpsc::UnboundedSender<String>>,
     pending: HashMap<u64, (u64, Value, String)>,
+    pending_order: VecDeque<u64>,
     owners: HashMap<i64, u64>,
     next_id: u64,
 }
 
 impl Router {
     fn route_to_browser(&mut self, client: u64, text: &str) -> Option<String> {
+        const MAX_PENDING_REQUESTS: usize = 4_096;
         let mut message: Value = serde_json::from_str(text).ok()?;
         if let Some(id) = message.get("id").cloned() {
+            while self.pending.len() >= MAX_PENDING_REQUESTS {
+                let Some(oldest_id) = self.pending_order.pop_front() else {
+                    break;
+                };
+                if let Some((evicted_client, original_id, _)) = self.pending.remove(&oldest_id) {
+                    if let Some(sender) = self.clients.get(&evicted_client) {
+                        let err_msg = json!({
+                            "id": original_id,
+                            "error": {
+                                "code": -32000,
+                                "message": "Request evicted because browser host pending queue exceeded capacity"
+                            }
+                        });
+                        let _ = sender.send(err_msg.to_string());
+                    }
+                }
+            }
             self.next_id += 1;
             let method = message["method"].as_str().unwrap_or("").to_string();
             self.pending.insert(self.next_id, (client, id, method));
+            self.pending_order.push_back(self.next_id);
             message["id"] = json!(self.next_id);
         }
         Some(message.to_string())
@@ -147,10 +170,22 @@ where
 {
     std::fs::create_dir_all(dir)?;
     set_mode(dir, 0o700);
-    let socket = dir.join(format!("{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket)?;
-    set_mode(&socket, 0o600);
+    #[cfg(unix)]
+    let (socket, listener) = {
+        let socket = dir.join(format!("{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket)?;
+        set_mode(&socket, 0o600);
+        (socket, listener)
+    };
+    #[cfg(windows)]
+    let (socket, pipe_name) = {
+        let pid = std::process::id();
+        let pipe_name = format!(r"\\.\pipe\corex-browser-{pid}");
+        let marker = dir.join(format!("{pid}.pipe"));
+        std::fs::write(&marker, &pipe_name)?;
+        (marker, pipe_name)
+    };
 
     let (to_browser, mut browser_queue) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
@@ -169,7 +204,30 @@ where
         let router = router.clone();
         async move {
             let mut next_client = 0u64;
-            while let Ok((stream, _)) = listener.accept().await {
+            #[cfg(windows)]
+            let mut server = match ServerOptions::new().first_pipe_instance(true).create(&pipe_name) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            loop {
+                #[cfg(unix)]
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(_) => break,
+                };
+                #[cfg(windows)]
+                let stream = {
+                    if server.connect().await.is_err() {
+                        break;
+                    }
+                    let connected = server;
+                    server = match ServerOptions::new().create(&pipe_name) {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    };
+                    connected
+                };
+
                 let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
                     continue;
                 };
@@ -244,16 +302,29 @@ async fn relay_browser_frames<R: AsyncRead + Unpin>(stdin: &mut R, router: &Shar
     }
 }
 
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
 }
 
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) {}
+
 pub(crate) fn browser_config_dirs_named() -> Vec<(String, PathBuf)> {
     let Some(base) = directories::BaseDirs::new() else {
         return Vec::new();
     };
-    let mut candidates: Vec<(&str, PathBuf)> = if cfg!(target_os = "macos") {
+    let mut candidates: Vec<(&str, PathBuf)> = if cfg!(windows) {
+        let local = base.data_local_dir().to_path_buf();
+        vec![
+            ("Google Chrome", local.join(r"Google\Chrome\User Data")),
+            ("Chromium", local.join(r"Chromium\User Data")),
+            ("Brave", local.join(r"BraveSoftware\Brave-Browser\User Data")),
+            ("Microsoft Edge", local.join(r"Microsoft\Edge\User Data")),
+            ("Vivaldi", local.join(r"Vivaldi\User Data")),
+        ]
+    } else if cfg!(target_os = "macos") {
         let root = base.home_dir().join("Library/Application Support");
         vec![
             ("Google Chrome", root.join("Google/Chrome")),
@@ -285,7 +356,16 @@ pub(crate) fn browser_config_dirs_named() -> Vec<(String, PathBuf)> {
 }
 
 pub(crate) fn launcher_path() -> PathBuf {
-    data_dir().join("corex-browser-host")
+    if cfg!(windows) {
+        data_dir().join("corex-browser-host.cmd")
+    } else {
+        data_dir().join("corex-browser-host")
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_manifest_path() -> PathBuf {
+    data_dir().join(format!("{HOST_NAME}.json"))
 }
 
 fn write_if_changed(path: &Path, content: &str, mode: u32) -> Result<()> {
@@ -302,12 +382,19 @@ pub fn install_native_host() -> Result<()> {
     let root = data_dir();
     std::fs::create_dir_all(&root)?;
     let launcher = launcher_path();
+    #[cfg(unix)]
     write_if_changed(
         &launcher,
         &format!(
             "#!/bin/sh\nexec '{}' browser-host \"$@\"\n",
             exe.to_string_lossy().replace('\'', "'\\''")
         ),
+        0o755,
+    )?;
+    #[cfg(windows)]
+    write_if_changed(
+        &launcher,
+        &format!("@echo off\r\n\"{}\" browser-host %*\r\n", exe.display()),
         0o755,
     )?;
     let manifest = serde_json::to_string_pretty(&serde_json::json!({
@@ -317,10 +404,33 @@ pub fn install_native_host() -> Result<()> {
         "type": "stdio",
         "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],
     }))?;
+    #[cfg(unix)]
     for (_, config) in browser_config_dirs_named() {
         let hosts = config.join("NativeMessagingHosts");
         std::fs::create_dir_all(&hosts)?;
         write_if_changed(&hosts.join(format!("{HOST_NAME}.json")), &manifest, 0o644)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let manifest_path = windows_manifest_path();
+        write_if_changed(&manifest_path, &manifest, 0o644)?;
+        let manifest_str = manifest_path.to_string_lossy().into_owned();
+        for key in [
+            format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{HOST_NAME}"),
+            format!(r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\{HOST_NAME}"),
+            format!(r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{HOST_NAME}"),
+            format!(r"HKCU\Software\Chromium\NativeMessagingHosts\{HOST_NAME}"),
+        ] {
+            let _ = std::process::Command::new("reg.exe")
+                .args(["add", &key, "/ve", "/t", "REG_SZ", "/d", &manifest_str, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
     }
     Ok(())
 }

@@ -66,7 +66,11 @@ pub use client::{
     get_sudo_password, is_truncated_finish, parse_openai_sse_data, set_sudo_password, LlmClient,
     StreamEvent, TRUNCATED_TOOL_CALL_ERROR,
 };
-pub use config::{Config, McpServerConfig, WheelAcceleration, WindowSource, YoloMode};
+pub use config::{
+    validate_local_llm_url, Config, LogDisplayMode, McpServerConfig, ThinkingDisplayMode,
+    ViewPreset, WheelAcceleration, WindowSource, YoloMode, DEFAULT_LOG_PREVIEW_LINES,
+    DEFAULT_MAX_TURNS_PER_PROMPT,
+};
 pub use file_lock::lock_path;
 pub use forensic::ForensicLogger;
 pub use history::HistoryStore;
@@ -74,13 +78,28 @@ pub use json_repair::parse_lenient_json;
 pub use local_client::LocalLlmClient;
 pub use reasoning_cache::ReasoningCache;
 pub use secure_fs::{ensure_private_dir, sanitize_for_terminal, write_private, write_private_atomic};
-pub use session::{Session, SessionSummary};
+pub use session::{Session, SessionHeldError, SessionLease, SessionSearchHit, SessionSummary};
 pub use context_prune::{prune_tool_results, PruneStats};
-pub use repeat_guard::{observe_tool_call, reset_repeat_guard};
+pub use repeat_guard::{check_tool_call, observe_tool_call, reset_repeat_guard, RepeatAction};
 pub use spill::{is_spill_path, spill_large_output};
-pub use tool_images::{drain_tool_images_message, is_tool_image_message, push_tool_image};
-pub use subagent::{get_subagent_manager, SubagentManager, SubagentRole, SubagentStatus, SubagentTask};
+pub use tool_images::{drain_tool_images_message, is_tool_image_message, push_tool_image, push_tool_image_exact};
+pub use subagent::{
+    get_subagent_manager, CustomAgentDef, InboxMessage, SubagentManager, SubagentSpec,
+    SubagentStatus, SubagentTask, MAX_SUBAGENT_DEPTH,
+};
 pub use types::*;
+
+/// True for synthetic runtime notifications injected by Corex into the conversation timeline
+/// (background shell completions/input prompts, subagent completions, scheduled triggers, and
+/// user `!` shell captures). Shared across wire adapters, compaction, reminders, and session
+/// turn tracking so none of them drift out of sync.
+pub fn is_runtime_notification(text: &str) -> bool {
+    text.starts_with("TASK_DONE|")
+        || text.starts_with("SUBAGENT_DONE|")
+        || text.starts_with("TASK_WAITING_INPUT|")
+        || text.starts_with("SCHEDULE_FIRED|")
+        || text.starts_with("USER_SHELL|")
+}
 
 /// Trims free memory pages back to the OS allocator on Linux (glibc malloc_trim).
 /// Prevents memory fragmentation and lowers RSS after large tasks/turns.

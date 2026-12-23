@@ -8,23 +8,22 @@
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
 
-/// How the text actually reached the clipboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// Wayland session clipboard via `wl-copy`.
     Wayland,
-    /// X11 session clipboard via `xclip` or `xsel`.
     X11,
-    /// OSC 52 escape sequence, forwarded to the clipboard by the terminal emulator.
+    MacOs,
+    Windows,
     Osc52,
 }
 
 impl Route {
-    /// Human-readable name of the route, for logs and messages.
     pub fn label(self) -> &'static str {
         match self {
             Route::Wayland => "Wayland clipboard",
             Route::X11 => "X11 clipboard",
+            Route::MacOs => "macOS clipboard",
+            Route::Windows => "Windows clipboard",
             Route::Osc52 => "OSC 52",
         }
     }
@@ -71,9 +70,21 @@ pub fn copy(text: &str) -> Result<Route, String> {
         return Ok(Route::Wayland);
     }
 
-    // Wayland first: it reaches the real session clipboard even from inside tmux, which is
-    // exactly the setup where the terminal's own selection is most degraded.
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() && pipe_to("wl-copy", &[], text).is_ok() {
+    if cfg!(target_os = "macos") && pipe_to("pbcopy", &[], text).is_ok() {
+        return Ok(Route::MacOs);
+    }
+
+    #[cfg(windows)]
+    if win32_write_text(text).is_ok() {
+        return Ok(Route::Windows);
+    }
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && pipe_to("wl-copy", &["--type", "text/plain;charset=utf-8"], text).is_ok()
+    {
+        if std::env::var_os("TMUX").is_some() && text.len() <= 100_000 {
+            let _ = write_osc52(text);
+        }
         return Ok(Route::Wayland);
     }
 
@@ -81,6 +92,9 @@ pub fn copy(text: &str) -> Result<Route, String> {
         && (pipe_to("xclip", &["-selection", "clipboard"], text).is_ok()
             || pipe_to("xsel", &["--clipboard", "--input"], text).is_ok())
     {
+        if std::env::var_os("TMUX").is_some() && text.len() <= 100_000 {
+            let _ = write_osc52(text);
+        }
         return Ok(Route::X11);
     }
 
@@ -100,10 +114,12 @@ pub fn copy_primary(text: &str) -> Option<Route> {
         remember_primary_for_tests(text);
         return Some(Route::Wayland);
     }
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") || cfg!(windows) {
         return None;
     }
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() && pipe_to("wl-copy", &["--primary"], text).is_ok() {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && pipe_to("wl-copy", &["--primary", "--type", "text/plain;charset=utf-8"], text).is_ok()
+    {
         return Some(Route::Wayland);
     }
     if std::env::var_os("DISPLAY").is_some()
@@ -242,7 +258,45 @@ fn read_image_bytes() -> Result<Option<Vec<u8>>, String> {
     Ok(None)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_image_bytes() -> Result<Option<Vec<u8>>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let script = "\
+        Add-Type -AssemblyName System.Windows.Forms; \
+        Add-Type -AssemblyName System.Drawing; \
+        $img = [System.Windows.Forms.Clipboard]::GetImage(); \
+        if ($null -eq $img) { exit 0 }; \
+        $ms = New-Object System.IO.MemoryStream; \
+        $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); \
+        [Console]::Out.Write([Convert]::ToBase64String($ms.ToArray()))";
+
+    let child = Command::new("powershell.exe")
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("powershell clipboard: {e}"))?;
+
+    let output = child.wait_with_output().map_err(|e| format!("powershell clipboard: {e}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let b64 = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if b64.is_empty() {
+        return Ok(None);
+    }
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|e| format!("clipboard image decode: {e}"))?;
+    Ok((!bytes.is_empty()).then_some(bytes))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_image_bytes() -> Result<Option<Vec<u8>>, String> {
     Ok(None)
 }
@@ -265,9 +319,136 @@ pub fn read_text() -> Option<String> {
     bytes.ok().and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
-#[cfg(not(unix))]
+/// Reads the Linux X11/Wayland primary selection (what a native terminal drag populates).
+pub fn read_primary() -> Option<String> {
+    #[cfg(test)]
+    {
+        return TEST_PRIMARY.with(|c| c.borrow().clone());
+    }
+    #[cfg(all(not(test), unix, not(target_os = "macos")))]
+    {
+        let timeout = std::time::Duration::from_millis(250);
+        let bytes = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            capture_with_timeout("wl-paste", &["--primary", "--no-newline", "--type", "text"], timeout)
+        } else if std::env::var_os("DISPLAY").is_some() {
+            capture_with_timeout("xclip", &["-selection", "primary", "-o"], timeout)
+        } else {
+            return None;
+        };
+        bytes.ok().and_then(|bytes| String::from_utf8(bytes).ok())
+    }
+    #[cfg(all(not(test), any(not(unix), target_os = "macos")))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub fn read_text() -> Option<String> {
+    win32_read_text()
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn read_text() -> Option<String> {
     None
+}
+
+#[cfg(windows)]
+mod win32_clip {
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut core::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut core::ffi::c_void;
+        fn SetClipboardData(format: u32, mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut core::ffi::c_void;
+        fn GlobalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn GlobalLock(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn GlobalUnlock(mem: *mut core::ffi::c_void) -> i32;
+    }
+
+    pub fn write_text(text: &str) -> Result<(), String> {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+        // SAFETY: standard Win32 clipboard ownership sequence; `GlobalFree` is only called if
+        // `SetClipboardData` rejects ownership.
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return Err("OpenClipboard failed".to_string());
+            }
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                return Err("EmptyClipboard failed".to_string());
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                CloseClipboard();
+                return Err("GlobalAlloc failed".to_string());
+            }
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return Err("GlobalLock failed".to_string());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            GlobalUnlock(hmem);
+            let res = SetClipboardData(CF_UNICODETEXT, hmem);
+            if res.is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return Err("SetClipboardData failed".to_string());
+            }
+            CloseClipboard();
+        }
+        Ok(())
+    }
+
+    pub fn read_text() -> Option<String> {
+        // SAFETY: reads a NUL-terminated UTF-16 buffer owned by the clipboard while locked.
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                CloseClipboard();
+                return None;
+            }
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                CloseClipboard();
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 && len < 4 * 1024 * 1024 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            GlobalUnlock(handle);
+            CloseClipboard();
+            Some(text)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn win32_write_text(text: &str) -> Result<(), String> {
+    win32_clip::write_text(text)
+}
+
+#[cfg(windows)]
+fn win32_read_text() -> Option<String> {
+    win32_clip::read_text()
 }
 
 /// The preferred image format among the types a clipboard offers (one per line).
@@ -280,6 +461,11 @@ fn pick_image_type(listing: &str) -> Option<&'static str> {
 /// Runs a clipboard utility and returns what it printed, giving up after [`READ_TIMEOUT`].
 #[cfg(unix)]
 fn capture(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    capture_with_timeout(program, args, READ_TIMEOUT)
+}
+
+#[cfg(unix)]
+fn capture_with_timeout(program: &str, args: &[&str], timeout: std::time::Duration) -> Result<Vec<u8>, String> {
     use std::io::Read;
     const MAX_CLIPBOARD_CAPTURE_BYTES: u64 =
         corex_tools::fs_tools::READ_IMAGE_MAX_BYTES + 1024 * 1024;
@@ -311,7 +497,7 @@ fn capture(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
             .wait();
         let _ = tx.send((read_res, wait_res, buf));
     });
-    match rx.recv_timeout(READ_TIMEOUT) {
+    match rx.recv_timeout(timeout) {
         Ok((Ok(_), Ok(status), stdout)) if status.success() => Ok(stdout),
         Ok((_, Ok(_), _)) => Err(format!("{program} could not read the clipboard")),
         Ok((Err(err), _, _)) | Ok((_, Err(err), _)) => Err(format!("{program}: {err}")),
@@ -349,7 +535,21 @@ fn pipe_to(program: &str, args: &[&str], text: &str) -> Result<(), String> {
 
     if let Err(err) = write_result {
         let _ = child.kill();
+        let _ = child.wait();
         return Err(err);
+    }
+
+    // Wait briefly for immediate startup failures (broken WAYLAND_DISPLAY/DISPLAY) or fast
+    // fork-and-exit utilities like `wl-copy` so copy() falls back accurately.
+    for _ in 0..40 {
+        match child.try_wait() {
+            Ok(Some(status)) if !status.success() => {
+                return Err(format!("{program} exited with {status}"));
+            }
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(_) => break,
+        }
     }
 
     reap(child);

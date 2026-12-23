@@ -1,15 +1,15 @@
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod bridge;
 mod cdp;
 pub mod diagnostics;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod host;
 mod snapshot;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod unsupported;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use unsupported as bridge;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use unsupported as host;
 
 use std::collections::HashMap;

@@ -355,11 +355,11 @@ async fn submit(app: &mut App, cmd_to_run: String, send_now: bool, event_tx: &Ev
         return Flow::Handled;
     }
 
-    // Poll any ready startup MCP tools without blocking the UI thread: if slow MCP servers
-    // (e.g. 3+ seconds of stdio/remote handshakes) are still connecting when the user presses
-    // Enter on their first message, the prompt submits immediately with zero UI freeze and
-    // `poll_mcp_tools()` registers the MCP tools in the background as soon as they finish.
-    let _ = app.poll_mcp_tools();
+    if app.session.messages.is_empty() && app.mcp_startup_rx.is_some() {
+        app.finish_mcp_startup_load().await;
+    } else {
+        let _ = app.poll_mcp_tools();
+    }
 
     // A message sent while a `!command` or `/compact` runs waits for it to finish.
     if app.is_streaming || app.is_compacting() || app.user_shell_rx.is_some() {
@@ -373,6 +373,9 @@ async fn submit(app: &mut App, cmd_to_run: String, send_now: bool, event_tx: &Ev
     }
 
     corex_core::reset_repeat_guard();
+    app.autonomous_turns = 0;
+    app.paused_by_turn_guard = false;
+    corex_tools::policy::clear_untrusted_taint();
     let message = app.user_message(user_prompt_clean);
     app.session.add_message(message);
     app.scroll_to_bottom();

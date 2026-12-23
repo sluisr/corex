@@ -49,18 +49,18 @@ fn joins_run(msg: &Message) -> bool {
     }
 }
 
-fn speaks(msg: &Message) -> bool {
+fn speaks(msg: &Message, show_thought: bool) -> bool {
     msg.text_content().is_some_and(|text| !text.trim().is_empty())
-        || msg.reasoning_content.as_deref().is_some_and(|cot| !cot.trim().is_empty())
+        || (show_thought && msg.reasoning_content.as_deref().is_some_and(|cot| !cot.trim().is_empty()))
 }
 
-pub fn run_start(messages: &[Message], idx: usize) -> Option<usize> {
+pub fn run_start(messages: &[Message], idx: usize, show_thought: bool) -> Option<usize> {
     let mut start = None;
     for i in (0..=idx.min(messages.len().checked_sub(1)?)).rev() {
         let msg = &messages[i];
         if is_browser_step(msg) {
             start = Some(i);
-            if speaks(msg) {
+            if speaks(msg, show_thought) {
                 break;
             }
         }
@@ -71,10 +71,13 @@ pub fn run_start(messages: &[Message], idx: usize) -> Option<usize> {
     start
 }
 
-pub fn run_end(messages: &[Message], start: usize, limit: usize) -> usize {
+pub fn run_end(messages: &[Message], start: usize, limit: usize, show_thought: bool) -> usize {
     let limit = limit.min(messages.len());
     let mut end = (start + 1).min(limit);
-    while end < limit && joins_run(&messages[end]) && !(is_browser_step(&messages[end]) && speaks(&messages[end])) {
+    while end < limit
+        && joins_run(&messages[end])
+        && !(is_browser_step(&messages[end]) && speaks(&messages[end], show_thought))
+    {
         end += 1;
     }
     end
@@ -242,12 +245,12 @@ mod tests {
             result("Typed"),
             Message { role: "assistant".to_string(), ..Message::user("Done.") },
         ];
-        assert_eq!(run_start(&messages, 0), None);
-        assert_eq!(run_start(&messages, 1), Some(1));
-        assert_eq!(run_start(&messages, 4), Some(1));
-        assert_eq!(run_start(&messages, 5), None);
-        assert_eq!(run_end(&messages, 1, messages.len()), 5);
-        assert_eq!(run_end(&messages, 1, 3), 3);
+        assert_eq!(run_start(&messages, 0, true), None);
+        assert_eq!(run_start(&messages, 1, true), Some(1));
+        assert_eq!(run_start(&messages, 4, true), Some(1));
+        assert_eq!(run_start(&messages, 5, true), None);
+        assert_eq!(run_end(&messages, 1, messages.len(), true), 5);
+        assert_eq!(run_end(&messages, 1, 3, true), 3);
     }
 
     #[test]
@@ -261,15 +264,15 @@ mod tests {
             step(r#"{"action":"type","text":"Triade","ref":"e3"}"#),
             result("Typed"),
         ];
-        assert_eq!(run_start(&messages, 2), Some(1));
-        assert_eq!(run_end(&messages, 1, messages.len()), 3);
-        assert_eq!(run_start(&messages, 3), Some(3));
-        assert_eq!(run_start(&messages, 6), Some(3));
-        assert_eq!(run_end(&messages, 3, messages.len()), 7);
+        assert_eq!(run_start(&messages, 2, true), Some(1));
+        assert_eq!(run_end(&messages, 1, messages.len(), true), 3);
+        assert_eq!(run_start(&messages, 3, true), Some(3));
+        assert_eq!(run_start(&messages, 6, true), Some(3));
+        assert_eq!(run_end(&messages, 3, messages.len(), true), 7);
     }
 
     #[test]
-    fn a_step_with_reasoning_starts_its_own_group() {
+    fn a_step_with_reasoning_starts_its_own_group_only_when_thoughts_are_shown() {
         let messages = vec![
             Message::user("check the page"),
             step(r#"{"action":"click","ref":"e1"}"#),
@@ -280,10 +283,16 @@ mod tests {
             },
             result("Clicked"),
         ];
-        assert_eq!(run_start(&messages, 2), Some(1));
-        assert_eq!(run_end(&messages, 1, messages.len()), 3);
-        assert_eq!(run_start(&messages, 3), Some(3));
-        assert_eq!(run_end(&messages, 3, messages.len()), 5);
+        assert_eq!(run_start(&messages, 2, true), Some(1));
+        assert_eq!(run_end(&messages, 1, messages.len(), true), 3);
+        assert_eq!(run_start(&messages, 3, true), Some(3));
+        assert_eq!(run_end(&messages, 3, messages.len(), true), 5);
+
+        // When thoughts are hidden, reasoning_content does not split the browser run.
+        assert_eq!(run_start(&messages, 2, false), Some(1));
+        assert_eq!(run_start(&messages, 3, false), Some(1));
+        assert_eq!(run_start(&messages, 4, false), Some(1));
+        assert_eq!(run_end(&messages, 1, messages.len(), false), 5);
     }
 
     #[test]

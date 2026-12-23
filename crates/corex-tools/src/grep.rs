@@ -20,7 +20,7 @@ impl Tool for GrepTool {
     fn needs_confirmation(&self, args: &serde_json::Value, context: &ToolContext) -> bool {
         crate::fs_tools::read_path_needs_confirmation(
             self.name(),
-            args.get("dir_path").and_then(|v| v.as_str()),
+            crate::fs_tools::dir_path_arg(args),
             context,
         )
     }
@@ -81,9 +81,7 @@ impl Tool for GrepTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(50) as usize;
 
-        let root_dir = args
-            .get("dir_path")
-            .and_then(|v| v.as_str())
+        let root_dir = crate::fs_tools::dir_path_arg(&args)
             .map(|p| resolve_path(&context.workspace_dir, p))
             .unwrap_or_else(|| context.workspace_dir.clone());
 

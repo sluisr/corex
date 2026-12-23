@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
-const MAX_CACHE_ENTRIES: usize = 100;
-const MAX_REASONING_CHARS: usize = 32_000;
+const MAX_CACHE_ENTRIES: usize = 1_000;
+const MAX_REASONING_CHARS: usize = 512_000;
 const MAX_RAW_KEY_BYTES: usize = 256;
+const MAX_CACHE_FILE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// In-memory reasoning cache with deterministic FIFO eviction.
 /// Uses a HashMap for O(1) lookups and a VecDeque to track insertion order
@@ -30,7 +31,7 @@ impl ReasoningCache {
         let mut raw_map = HashMap::new();
         if cache_file.exists() {
             if let Ok(meta) = fs::metadata(&cache_file) {
-                if meta.len() <= 5 * 1024 * 1024 {
+                if meta.len() <= MAX_CACHE_FILE_BYTES {
                     if let Ok(data) = fs::read_to_string(&cache_file) {
                         if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(&data) {
                             raw_map = parsed;

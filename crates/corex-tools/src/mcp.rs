@@ -1,17 +1,210 @@
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot, Mutex};
 use corex_core::config::McpServerConfig;
 
 use crate::types::{Tool, ToolContext, ToolOutput};
+
+/// A server-initiated MCP `elicitation/create` request asking the user for consent or form input
+/// mid-tool-call (used by DeepSeek Computer Use `dsh --profile cua-mcp` and other 2025-06-18+ servers).
+#[derive(Debug, Clone)]
+pub struct McpElicitationRequest {
+    pub server_name: String,
+    pub message: String,
+    /// Form mode JSON schema (`requestedSchema`), when the server expects structured fields.
+    pub requested_schema: Option<Value>,
+    /// URL mode target (`url`), when the server directs the user to an out-of-band flow.
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpElicitationAction {
+    Accept,
+    Decline,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpElicitationResponse {
+    pub action: McpElicitationAction,
+    pub content: Option<Map<String, Value>>,
+}
+
+impl McpElicitationResponse {
+    pub fn accept(content: Option<Map<String, Value>>) -> Self {
+        Self {
+            action: McpElicitationAction::Accept,
+            content,
+        }
+    }
+
+    pub fn decline() -> Self {
+        Self {
+            action: McpElicitationAction::Decline,
+            content: None,
+        }
+    }
+
+    pub fn cancel() -> Self {
+        Self {
+            action: McpElicitationAction::Cancel,
+            content: None,
+        }
+    }
+}
+
+pub struct PendingMcpElicitation {
+    pub request: McpElicitationRequest,
+    pub reply: oneshot::Sender<McpElicitationResponse>,
+}
+
+pub type McpElicitationSender = mpsc::UnboundedSender<PendingMcpElicitation>;
+
+fn elicitation_broker() -> &'static RwLock<Option<(u64, McpElicitationSender)>> {
+    static BROKER: OnceLock<RwLock<Option<(u64, McpElicitationSender)>>> = OnceLock::new();
+    BROKER.get_or_init(|| RwLock::new(None))
+}
+
+static NEXT_ELICITATION_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Registers (or clears) the UI channel that handles server-initiated MCP `elicitation/create`
+/// requests. When unset (e.g. non-interactive headless runs), elicitation requests fail closed
+/// with `"decline"`.
+pub fn set_mcp_elicitation_sender(sender: Option<McpElicitationSender>) {
+    if let Ok(mut guard) = elicitation_broker().write() {
+        *guard = sender.map(|tx| (NEXT_ELICITATION_GEN.fetch_add(1, Ordering::SeqCst), tx));
+    }
+}
+
+/// RAII guard that clears the registered MCP elicitation sender when dropped — only if this
+/// guard's generation is still the active handler (prevents an older guard from wiping a newer one).
+pub struct McpElicitationGuard {
+    generation: u64,
+}
+
+impl McpElicitationGuard {
+    pub fn install(sender: McpElicitationSender) -> Self {
+        let gen = NEXT_ELICITATION_GEN.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = elicitation_broker().write() {
+            *guard = Some((gen, sender));
+        }
+        Self { generation: gen }
+    }
+}
+
+impl Drop for McpElicitationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = elicitation_broker().write() {
+            if guard.as_ref().is_some_and(|(gen, _)| *gen == self.generation) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+const ELICITATION_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn build_elicitation_result(resp: &McpElicitationResponse) -> Value {
+    match resp.action {
+        McpElicitationAction::Accept => match &resp.content {
+            Some(content) => json!({ "action": "accept", "content": content }),
+            None => json!({ "action": "accept" }),
+        },
+        McpElicitationAction::Decline => json!({ "action": "decline" }),
+        McpElicitationAction::Cancel => json!({ "action": "cancel" }),
+    }
+}
+
+async fn request_elicitation(server_name: &str, params: &Value) -> McpElicitationResponse {
+    let sender = elicitation_broker()
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|(_, tx)| tx.clone()));
+    let Some(tx) = sender else {
+        return McpElicitationResponse::decline();
+    };
+
+    let message = params
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("MCP server requested your confirmation.")
+        .to_string();
+    let requested_schema = params.get("requestedSchema").cloned();
+    let url = params
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let pending = PendingMcpElicitation {
+        request: McpElicitationRequest {
+            server_name: server_name.to_string(),
+            message,
+            requested_schema,
+            url,
+        },
+        reply: reply_tx,
+    };
+    if tx.send(pending).is_err() {
+        return McpElicitationResponse::decline();
+    }
+    let wait_fut = tokio::time::timeout(ELICITATION_WAIT_TIMEOUT, reply_rx);
+    let outcome = match crate::shell::current_cancel_token() {
+        Some(ct) => tokio::select! {
+            _ = ct.cancelled() => return McpElicitationResponse::cancel(),
+            res = wait_fut => res,
+        },
+        None => wait_fut.await,
+    };
+    outcome
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_else(McpElicitationResponse::cancel)
+}
+
+async fn handle_server_request(server_name: &str, parsed: &Value) -> Value {
+    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+    let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    match method {
+        "elicitation/create" => {
+            let params = parsed.get("params").unwrap_or(&Value::Null);
+            let resp = request_elicitation(server_name, params).await;
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": build_elicitation_result(&resp)
+            })
+        }
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {method}")
+            }
+        }),
+    }
+}
+
+fn is_server_request(parsed: &Value) -> bool {
+    parsed.get("method").and_then(|v| v.as_str()).is_some()
+        && parsed.get("id").is_some_and(|v| !v.is_null())
+}
 
 #[derive(Debug, Clone)]
 pub struct McpServerStatus {
@@ -43,8 +236,9 @@ fn drop_unportable_patterns(schema: &mut Value) {
 const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_TOOL_PAGES: usize = 100;
-/// Version advertised to local (stdio) servers, which every SDK already speaks.
-const STDIO_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Version advertised to local (stdio) servers: 2025-06-18 enables MCP elicitation (used by
+/// DeepSeek `dsh --profile cua-mcp`), while older servers negotiate down via `initialize`.
+const STDIO_PROTOCOL_VERSION: &str = "2025-06-18";
 /// Version advertised to remote servers: Streamable HTTP was introduced in 2025-03-26, and a
 /// remote endpoint rejects the older revisions that predate it.
 const REMOTE_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -57,28 +251,42 @@ enum McpTransport {
 }
 
 impl McpTransport {
-    async fn request(&self, request: &Value) -> Result<Value> {
+    async fn request(&self, request: &Value, timeout: Duration) -> Result<Value> {
         match self {
             McpTransport::Stdio(stdio) => {
                 let mut guard = stdio.lock().await;
-                guard.request(request).await
+                guard.request(request, timeout).await
             }
-            McpTransport::Http(http) => http.request(request).await,
+            McpTransport::Http(http) => http.request(request, timeout).await,
         }
     }
 }
 
 struct StdioTransport {
+    server_name: String,
     stdin: ChildStdin,
     stdout_reader: BufReader<ChildStdout>,
     read_buf: Vec<u8>,
 }
 
 impl StdioTransport {
-    async fn request(&mut self, request: &Value) -> Result<Value> {
-        let payload = serde_json::to_string(request)? + "\n";
+    async fn write_message(&mut self, msg: &Value) -> Result<()> {
+        let payload = serde_json::to_string(msg)? + "\n";
         self.stdin.write_all(payload.as_bytes()).await?;
         self.stdin.flush().await?;
+        Ok(())
+    }
+
+    async fn request(&mut self, request: &Value, timeout: Duration) -> Result<Value> {
+        tokio::time::timeout(timeout, self.write_message(request))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Timeout writing to MCP server '{}' ({}s; raise timeout_secs in its config if it needs longer)",
+                    self.server_name,
+                    timeout.as_secs()
+                )
+            })??;
 
         // If it's a notification without an "id", do not wait for a response
         if request.get("id").is_none() {
@@ -86,12 +294,39 @@ impl StdioTransport {
         }
 
         let expected_id = request.get("id").and_then(|v| v.as_u64());
-        while let Some(line) = self.read_next_line().await? {
+        let mut deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                bail!(
+                    "Timeout waiting for MCP server response ({}s; raise timeout_secs in its config if it needs longer)",
+                    timeout.as_secs()
+                );
+            }
+            let line = match tokio::time::timeout(remaining, self.read_next_line()).await {
+                Ok(res) => res?,
+                Err(_) => bail!(
+                    "Timeout waiting for MCP server response ({}s; raise timeout_secs in its config if it needs longer)",
+                    timeout.as_secs()
+                ),
+            };
+            let Some(line) = line else {
+                break;
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                if is_server_request(&parsed) {
+                    // User interaction (elicitation) is bounded separately; reset server deadline afterward.
+                    let reply = handle_server_request(&self.server_name, &parsed).await;
+                    tokio::time::timeout(timeout, self.write_message(&reply))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("Timeout writing elicitation reply to MCP server '{}'", self.server_name))??;
+                    deadline = tokio::time::Instant::now() + timeout;
+                    continue;
+                }
                 if let Some(response) = response_for(&parsed, expected_id) {
                     return Ok(response);
                 }
@@ -148,16 +383,13 @@ struct HttpTransport {
 }
 
 impl HttpTransport {
-    async fn request(&self, request: &Value) -> Result<Value> {
-        let is_notification = request.get("id").is_none();
-        let expected_id = request.get("id").and_then(|v| v.as_u64());
-
+    fn build_post(&self, body: &Value) -> reqwest::RequestBuilder {
         let mut builder = self
             .client
             .post(&self.url)
             .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .json(request);
+            .json(body);
         for (name, value) in &self.headers {
             builder = builder.header(name, value);
         }
@@ -171,10 +403,37 @@ impl HttpTransport {
                 builder = builder.header("mcp-protocol-version", version);
             }
         }
+        builder
+    }
 
-        let mut response = builder
-            .send()
+    async fn post_jsonrpc_reply(&self, reply: &Value, timeout: Duration) -> Result<()> {
+        let resp = tokio::time::timeout(timeout, self.build_post(reply).send())
             .await
+            .map_err(|_| anyhow::anyhow!("Timeout posting JSON-RPC reply to MCP server '{}'", self.server_name))?
+            .with_context(|| format!("Failed to post JSON-RPC reply to MCP server '{}'", self.server_name))?;
+        if !resp.status().is_success() {
+            bail!(
+                "MCP server '{}' rejected JSON-RPC reply with HTTP {}",
+                self.server_name,
+                resp.status()
+            );
+        }
+        Ok(())
+    }
+
+    async fn request(&self, request: &Value, timeout: Duration) -> Result<Value> {
+        let is_notification = request.get("id").is_none();
+        let expected_id = request.get("id").and_then(|v| v.as_u64());
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        let mut response = tokio::time::timeout(timeout, self.build_post(request).send())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Timeout waiting for MCP server response ({}s; raise timeout_secs in its config if it needs longer)",
+                    timeout.as_secs()
+                )
+            })?
             .with_context(|| format!("MCP server '{}' at {} is unreachable", self.server_name, self.url))?;
 
         if let Some(session) = response
@@ -212,12 +471,24 @@ impl HttpTransport {
             .unwrap_or_default()
             .to_ascii_lowercase();
         if content_type.contains("text/event-stream") {
-            return Self::read_event_stream(&mut response, expected_id, &self.server_name).await;
+            return self.read_event_stream(&mut response, expected_id, timeout, deadline).await;
         }
 
-        let body = response
-            .text()
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "Timeout waiting for MCP server response ({}s; raise timeout_secs in its config if it needs longer)",
+                timeout.as_secs()
+            );
+        }
+        let body = tokio::time::timeout(remaining, response.text())
             .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Timeout waiting for MCP server response ({}s; raise timeout_secs in its config if it needs longer)",
+                    timeout.as_secs()
+                )
+            })?
             .with_context(|| format!("Failed to read the reply of MCP server '{}'", self.server_name))?;
         serde_json::from_str(&body).with_context(|| {
             format!(
@@ -230,23 +501,52 @@ impl HttpTransport {
 
     /// Reads SSE events until the response matching `expected_id` arrives, then drops the stream.
     async fn read_event_stream(
+        &self,
         response: &mut reqwest::Response,
         expected_id: Option<u64>,
-        server_name: &str,
+        timeout: Duration,
+        mut deadline: tokio::time::Instant,
     ) -> Result<Value> {
         let mut buf = String::new();
-        while let Some(chunk) = response.chunk().await.context("Failed to read the MCP event stream")? {
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                bail!(
+                    "Timeout waiting for MCP server response ({}s; raise timeout_secs in its config if it needs longer)",
+                    timeout.as_secs()
+                );
+            }
+            let next = tokio::time::timeout(remaining, response.chunk())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Timeout waiting for MCP server response ({}s; raise timeout_secs in its config if it needs longer)",
+                        timeout.as_secs()
+                    )
+                })?
+                .context("Failed to read the MCP event stream")?;
+            let Some(chunk) = next else {
+                break;
+            };
             buf.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
             while let Some(end) = buf.find("\n\n") {
                 let event: String = buf.drain(..end + 2).collect();
                 if let Some(payload) = sse_payload(&event) {
+                    if is_server_request(&payload) {
+                        let reply = handle_server_request(&self.server_name, &payload).await;
+                        if let Err(err) = self.post_jsonrpc_reply(&reply, timeout.min(Duration::from_secs(30))).await {
+                            tracing::warn!(server = %self.server_name, %err, "Failed to post MCP JSON-RPC reply");
+                        }
+                        deadline = tokio::time::Instant::now() + timeout;
+                        continue;
+                    }
                     if let Some(value) = response_for(&payload, expected_id) {
                         return Ok(value);
                     }
                 }
             }
             if buf.len() > MAX_MCP_LINE_BYTES {
-                bail!("MCP server '{}' sent an event larger than the allowed 16 MiB", server_name);
+                bail!("MCP server '{}' sent an event larger than the allowed 16 MiB", self.server_name);
             }
         }
 
@@ -256,7 +556,7 @@ impl HttpTransport {
                 return Ok(value);
             }
         }
-        bail!("MCP server '{}' closed the event stream without answering", server_name)
+        bail!("MCP server '{}' closed the event stream without answering", self.server_name)
     }
 }
 
@@ -277,9 +577,12 @@ fn sse_payload(event: &str) -> Option<Value> {
     serde_json::from_str(&data).ok()
 }
 
-/// Whether a parsed message answers the request with `expected_id`. Anything else — progress
-/// notifications, log messages, replies to other requests — is skipped.
+/// Whether a parsed message answers the request with `expected_id`. Server-initiated requests
+/// (carrying `"method"`), notifications, and replies to other requests are skipped.
 fn response_for(parsed: &Value, expected_id: Option<u64>) -> Option<Value> {
+    if parsed.get("method").is_some() {
+        return None;
+    }
     match parsed.get("id").and_then(|v| v.as_u64()) {
         Some(id) => (Some(id) == expected_id).then(|| parsed.clone()),
         None => parsed.get("error").is_some().then(|| parsed.clone()),
@@ -459,11 +762,63 @@ impl McpClient {
         headers: &HashMap<String, String>,
         request_timeout: Duration,
     ) -> Result<Self> {
-        if !url.starts_with("http://") && !url.starts_with("https://") {
+        let parsed = reqwest::Url::parse(url).map_err(|_| {
+            anyhow::anyhow!("MCP server '{}' has invalid url '{}'", server_name, url)
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
             bail!("MCP server '{}' has url '{}', which is not http:// or https://", server_name, url);
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            bail!(
+                "Refusing to connect to MCP server '{}' with embedded userinfo in URL; use request headers instead.",
+                server_name
+            );
+        }
+        let Some(raw_host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+            bail!("MCP server '{}' URL is missing a host", server_name);
+        };
+        let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+        if parsed.scheme() == "http" {
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
+                || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+            if !is_loopback && !headers.is_empty() {
+                bail!(
+                    "Refusing to send authentication headers to remote MCP server '{}' over plaintext http:// ({}); use https:// instead.",
+                    server_name,
+                    host
+                );
+            }
+        }
+        let has_auth_headers = !headers.is_empty();
+        let initial_scheme = parsed.scheme().to_string();
+        let initial_host = host.to_ascii_lowercase();
+        let initial_port = parsed.port_or_known_default();
+        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("Too many redirects from MCP server");
+            }
+            let target = attempt.url();
+            // Never allow https -> http downgrade.
+            if initial_scheme == "https" && target.scheme() != "https" {
+                return attempt.error("Refusing HTTPS-to-HTTP redirect for MCP server");
+            }
+            // Never forward custom auth headers (e.g. X-Goog-Api-Key) to a different origin.
+            if has_auth_headers {
+                let target_host = target
+                    .host_str()
+                    .unwrap_or("")
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase();
+                if target_host != initial_host || target.port_or_known_default() != initial_port {
+                    return attempt.error("Refusing cross-origin redirect for authenticated MCP server");
+                }
+            }
+            attempt.follow()
+        });
         // No overall timeout: the event stream of a long generation must be allowed to stay open.
         let client = reqwest::Client::builder()
+            .redirect(redirect_policy)
             .connect_timeout(Duration::from_secs(30))
             .tcp_nodelay(true)
             .tcp_keepalive(Some(Duration::from_secs(30)))
@@ -518,6 +873,7 @@ impl McpClient {
         let client = Self {
             server_name: server_name.to_string(),
             transport: McpTransport::Stdio(Arc::new(Mutex::new(StdioTransport {
+                server_name: server_name.to_string(),
                 stdin,
                 stdout_reader: reader,
                 read_buf: Vec::new(),
@@ -533,13 +889,7 @@ impl McpClient {
     }
 
     async fn send_raw(&self, request: &Value) -> Result<Value> {
-        match tokio::time::timeout(self.request_timeout, self.transport.request(request)).await {
-            Ok(res) => res,
-            Err(_) => bail!(
-                "Timeout waiting for MCP server response ({}s; raise timeout_secs in its config if it needs longer)",
-                self.request_timeout.as_secs()
-            ),
-        }
+        self.transport.request(request, self.request_timeout).await
     }
 
     async fn initialize(&self, protocol_version: &str) -> Result<()> {
@@ -550,7 +900,9 @@ impl McpClient {
             "method": "initialize",
             "params": {
                 "protocolVersion": protocol_version,
-                "capabilities": {},
+                "capabilities": {
+                    "elicitation": {}
+                },
                 "clientInfo": {
                     "name": "corex",
                     "version": env!("CARGO_PKG_VERSION")
@@ -654,10 +1006,76 @@ impl McpClient {
         }
 
         let mut output_str = String::new();
+        let mut attached_images = 0usize;
         if let Some(content_arr) = resp.get("result").and_then(|r| r.get("content")).and_then(|c| c.as_array()) {
             for item in content_arr {
-                if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
-                    output_str.push_str(text);
+                let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                match item_type {
+                    "image" => {
+                        if let Some(data) = item.get("data").and_then(|d| d.as_str()).filter(|s| !s.is_empty()) {
+                            let mime = item
+                                .get("mimeType")
+                                .and_then(|m| m.as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("image/png");
+                            let data_uri = if data.starts_with("data:") {
+                                data.to_string()
+                            } else {
+                                format!("data:{mime};base64,{data}")
+                            };
+                            attached_images += 1;
+                            let label = format!("mcp:{}:{}:#{}", self.server_name, name, attached_images);
+                            // Preserve exact pixel dimensions for CUA backends (dsh cua-mcp, Trycua, Codex CUA).
+                            corex_core::push_tool_image_exact(label, data_uri);
+                            if !output_str.is_empty() && !output_str.ends_with('\n') {
+                                output_str.push('\n');
+                            }
+                            output_str.push_str(&format!(
+                                "[Image #{attached_images} ({mime}) returned by MCP tool '{name}' and attached in the next message.]"
+                            ));
+                        }
+                    }
+                    "resource" => {
+                        if let Some(res) = item.get("resource") {
+                            if let Some(text) = res.get("text").and_then(|t| t.as_str()) {
+                                if !output_str.is_empty() && !output_str.ends_with('\n') {
+                                    output_str.push('\n');
+                                }
+                                output_str.push_str(text);
+                            }
+                            if let (Some(blob), Some(mime)) = (
+                                res.get("blob").and_then(|b| b.as_str()).filter(|s| !s.is_empty()),
+                                res.get("mimeType").and_then(|m| m.as_str()).filter(|m| m.starts_with("image/")),
+                            ) {
+                                let data_uri = if blob.starts_with("data:") {
+                                    blob.to_string()
+                                } else {
+                                    format!("data:{mime};base64,{blob}")
+                                };
+                                attached_images += 1;
+                                let label = res
+                                    .get("uri")
+                                    .and_then(|u| u.as_str())
+                                    .map(|u| format!("mcp:{}:{}:{}", self.server_name, name, u))
+                                    .unwrap_or_else(|| format!("mcp:{}:{}:#{}", self.server_name, name, attached_images));
+                                corex_core::push_tool_image_exact(label, data_uri);
+                                if !output_str.is_empty() && !output_str.ends_with('\n') {
+                                    output_str.push('\n');
+                                }
+                                output_str.push_str(&format!(
+                                    "[Image #{attached_images} ({mime}) returned by MCP tool '{name}' and attached in the next message.]"
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
+                            if !output_str.is_empty() && !output_str.ends_with('\n') {
+                                output_str.push('\n');
+                            }
+                            output_str.push_str(text);
+                        }
+                    }
                 }
             }
         } else if let Some(res) = resp.get("result") {
@@ -1187,5 +1605,121 @@ for line in sys.stdin:
         assert!(!statuses[0].is_connected);
         assert_eq!(statuses[0].tools_count, 0);
         assert!(statuses[0].error.is_none());
+    }
+
+    #[test]
+    fn response_for_skips_server_requests_even_with_matching_id() {
+        let server_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "elicitation/create",
+            "params": {"message": "Allow Safari?"}
+        });
+        assert!(is_server_request(&server_req));
+        assert!(response_for(&server_req, Some(3)).is_none());
+    }
+
+    const CUA_FAKE_SERVER: &str = r#"
+import json, sys
+init_caps = None
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    method, params = msg["method"], msg.get("params", {})
+    if method == "initialize":
+        init_caps = params.get("capabilities", {})
+        result = {"protocolVersion": params["protocolVersion"], "capabilities": {}, "serverInfo": {"name": "cua-fake", "version": "1"}}
+    elif method == "tools/call" and params.get("name") == "screenshot":
+        result = {
+            "content": [
+                {"type": "text", "text": "captured 1920x1080"},
+                {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}
+            ]
+        }
+    elif method == "tools/call" and params.get("name") == "control_app":
+        # Ask the client for consent via MCP elicitation/create (using same id as tools/call to test disambiguation).
+        elicit_req = {
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "method": "elicitation/create",
+            "params": {
+                "message": "Allow CUA to control Safari?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {"allow": {"type": "boolean"}},
+                    "required": ["allow"]
+                }
+            }
+        }
+        print(json.dumps(elicit_req), flush=True)
+        reply_line = sys.stdin.readline()
+        reply = json.loads(reply_line)
+        elicit_res = reply.get("result", {})
+        result = {
+            "content": [{
+                "type": "text",
+                "text": json.dumps({"caps": init_caps, "elicitation": elicit_res})
+            }]
+        }
+    else:
+        result = {"content": [{"type": "text", "text": "ok"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+
+    fn cua_fake_server() -> McpServerConfig {
+        McpServerConfig::stdio("python3", vec!["-c".to_string(), CUA_FAKE_SERVER.to_string()])
+    }
+
+    #[tokio::test]
+    async fn mcp_image_blocks_are_forwarded_without_resizing() {
+        let _ = corex_core::drain_tool_images_message();
+        let client = McpClient::connect("cua", &cua_fake_server()).await.unwrap();
+        let out = client.call_tool("screenshot", json!({})).await.unwrap();
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("captured 1920x1080"), "{}", out.output);
+        assert!(out.output.contains("Image #1 (image/png)"), "{}", out.output);
+
+        let img_msg = corex_core::drain_tool_images_message().expect("MCP image should be queued");
+        match img_msg.content {
+            Some(corex_core::types::MessageContent::Parts(parts)) => {
+                assert_eq!(parts.len(), 2);
+                assert_eq!(parts[1].part_type, "image_url");
+                assert_eq!(
+                    parts[1].image_url.as_ref().expect("image_url").url,
+                    "data:image/png;base64,iVBORw0KGgo="
+                );
+            }
+            _ => panic!("expected multipart user message"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_elicitation_round_trip_and_fail_closed_default() {
+        // 1. Without a handler registered, elicitation fails closed with "decline".
+        set_mcp_elicitation_sender(None);
+        let client = McpClient::connect("cua", &cua_fake_server()).await.unwrap();
+        let out = client.call_tool("control_app", json!({})).await.unwrap();
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("\"action\": \"decline\"") || out.output.contains("\"action\":\"decline\""), "{}", out.output);
+        assert!(out.output.contains("\"elicitation\": {}") || out.output.contains("\"elicitation\":{}"), "{}", out.output);
+
+        // 2. With a handler registered, elicitation forwards the prompt and sends back "accept" + content.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard = McpElicitationGuard::install(tx);
+        let responder = tokio::spawn(async move {
+            let pending = rx.recv().await.expect("elicitation request");
+            assert_eq!(pending.request.server_name, "cua");
+            assert!(pending.request.message.contains("Safari"));
+            let mut content = Map::new();
+            content.insert("allow".to_string(), Value::Bool(true));
+            let _ = pending.reply.send(McpElicitationResponse::accept(Some(content)));
+        });
+
+        let out = client.call_tool("control_app", json!({})).await.unwrap();
+        responder.await.unwrap();
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("\"action\": \"accept\"") || out.output.contains("\"action\":\"accept\""), "{}", out.output);
+        assert!(out.output.contains("\"allow\": true") || out.output.contains("\"allow\":true"), "{}", out.output);
     }
 }

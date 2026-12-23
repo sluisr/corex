@@ -137,12 +137,35 @@ impl RemoteSession {
         timeout_secs: u64,
         may_repeat: bool,
     ) -> Result<RemoteCommandRecord> {
+        self.execute_command_with_sudo_password(cmd, initiator, sudo, timeout_secs, may_repeat, None)
+            .await
+    }
+
+    /// Executes a command in the remote session, optionally piping `sudo_password` to remote
+    /// `sudo -S -p ''` over SSH stdin when `sudo` or `node.sudo` is enabled.
+    pub async fn execute_command_with_sudo_password(
+        &mut self,
+        cmd: &str,
+        initiator: CommandInitiator,
+        sudo: bool,
+        timeout_secs: u64,
+        may_repeat: bool,
+        sudo_password: Option<&str>,
+    ) -> Result<RemoteCommandRecord> {
         let timestamp = Local::now().format("%H:%M:%S").to_string();
         let cwd_before = self.current_dir.clone();
 
         let wrapped = build_wrapped_command(&cwd_before, cmd);
 
-        let out = SshExecutor::execute_retrying(&self.node, &wrapped, sudo, timeout_secs, may_repeat).await?;
+        let out = SshExecutor::execute_retrying_with_sudo_password(
+            &self.node,
+            &wrapped,
+            sudo,
+            timeout_secs,
+            may_repeat,
+            sudo_password,
+        )
+        .await?;
 
         // Split stdout by DELIM
         let (actual_stdout, cwd_after) = if let Some(idx) = out.stdout.find(DELIM) {

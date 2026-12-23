@@ -38,6 +38,14 @@ impl Rates {
 const DEEPSEEK_FLASH_OFF_PEAK: Rates = Rates::per_million(0.003, 0.15, 0.6);
 const DEEPSEEK_PRO_OFF_PEAK: Rates = Rates::per_million(0.022, 0.66, 1.98);
 
+/// Official DeepSeek standalone Tool API fees (`https://api-docs.deepseek.com/`):
+/// - `/v1/tools/search`: $0.75 per 1,000 successful calls
+/// - `/v1/tools/fetch`:  $0.75 per 1,000 successful calls
+/// - `/v1/tools/ocr`:    $0.225 per 1,000 recognized pages
+pub const DEEPSEEK_TOOL_SEARCH_COST_PER_CALL: f64 = 0.75 / 1_000.0;
+pub const DEEPSEEK_TOOL_FETCH_COST_PER_CALL: f64 = 0.75 / 1_000.0;
+pub const DEEPSEEK_TOOL_OCR_COST_PER_PAGE: f64 = 0.225 / 1_000.0;
+
 // Chinese public holidays are off-peak too; they are not tracked, so those days are overestimated.
 pub fn is_deepseek_peak(at: DateTime<Utc>) -> bool {
     let weekday = !matches!(at.weekday(), Weekday::Sat | Weekday::Sun);
@@ -45,7 +53,7 @@ pub fn is_deepseek_peak(at: DateTime<Utc>) -> bool {
 }
 
 pub fn deepseek_rates_at(model: &str, at: DateTime<Utc>) -> Rates {
-    let off_peak = if model.contains("pro") || model.contains("reasoner") {
+    let off_peak = if crate::config::is_pro_model(model) || model.to_ascii_lowercase().contains("reasoner") {
         DEEPSEEK_PRO_OFF_PEAK
     } else {
         DEEPSEEK_FLASH_OFF_PEAK
@@ -97,6 +105,18 @@ impl Spend {
             None => self.unpriced_tokens += usage.total_tokens,
         }
     }
+
+    pub fn merge_from(&mut self, other: &Spend) {
+        self.usage.prompt_tokens += other.usage.prompt_tokens;
+        self.usage.prompt_cache_hit_tokens += other.usage.prompt_cache_hit_tokens;
+        self.usage.prompt_cache_miss_tokens += other.usage.prompt_cache_miss_tokens;
+        self.usage.completion_tokens += other.usage.completion_tokens;
+        self.usage.total_tokens += other.usage.total_tokens;
+        self.cost += other.cost;
+        self.saved += other.saved;
+        self.unpriced_tokens += other.unpriced_tokens;
+        self.local_tokens += other.local_tokens;
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -140,6 +160,33 @@ impl UsageMeter {
         }
     }
 
+    pub fn record_fee_for(&self, label: &str, requests: u32, cost: f64) {
+        if cost <= 0.0 && requests == 0 {
+            return;
+        }
+        if let Ok(mut state) = self.0.lock() {
+            state.total.cost += cost;
+            if let Some(entry) = state.by_model.iter_mut().find(|m| m.label == label) {
+                entry.requests += requests;
+                entry.spend.cost += cost;
+            } else {
+                let spend = Spend { cost, ..Spend::default() };
+                state.by_model.push(ModelSpend {
+                    label: label.to_string(),
+                    requests,
+                    spend,
+                });
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.total = Spend::default();
+            state.by_model.clear();
+        }
+    }
+
     pub fn spend(&self) -> Spend {
         self.0.lock().map(|s| s.total.clone()).unwrap_or_default()
     }
@@ -147,6 +194,34 @@ impl UsageMeter {
     pub fn model_spends(&self) -> Vec<ModelSpend> {
         self.0.lock().map(|s| s.by_model.clone()).unwrap_or_default()
     }
+}
+
+pub fn global_tool_meter() -> &'static UsageMeter {
+    static TOOL_METER: std::sync::OnceLock<UsageMeter> = std::sync::OnceLock::new();
+    TOOL_METER.get_or_init(UsageMeter::default)
+}
+
+pub fn reset_global_tool_meter() {
+    global_tool_meter().clear();
+}
+
+pub fn record_deepseek_search_call() {
+    global_tool_meter().record_fee_for("DeepSeek · Search API", 1, DEEPSEEK_TOOL_SEARCH_COST_PER_CALL);
+}
+
+pub fn record_deepseek_fetch_call() {
+    global_tool_meter().record_fee_for("DeepSeek · Fetch API", 1, DEEPSEEK_TOOL_FETCH_COST_PER_CALL);
+}
+
+pub fn record_deepseek_ocr_pages(pages: u64) {
+    if pages == 0 {
+        return;
+    }
+    global_tool_meter().record_fee_for(
+        "DeepSeek · OCR API",
+        1,
+        pages as f64 * DEEPSEEK_TOOL_OCR_COST_PER_PAGE,
+    );
 }
 
 /// Human-readable `Provider · Model` display label for a config snapshot (used in exit summaries
@@ -164,11 +239,14 @@ pub fn model_display_label(cfg: &Config) -> String {
         && (cfg.model == "deepseek-flash"
             || cfg.model == "deepseek-v4.1-flash"
             || cfg.model == "deepseek-v4.1-flash-1017"
+            || cfg.model == "deepseek-v4.1-flash-1214"
             || cfg.model == "deepseek-v4-flash"
             || cfg.model == "deepseek-chat")
     {
         if cfg.model == "deepseek-v4.1-flash-1017" {
             "DeepSeek-V4.1-Flash-1017".to_string()
+        } else if cfg.model == "deepseek-v4.1-flash-1214" {
+            "DeepSeek-V4.1-Flash-1214".to_string()
         } else {
             "DeepSeek-V4.1-Flash".to_string()
         }

@@ -125,6 +125,21 @@ pub fn check_launcher(launcher: &Path) -> (bool, Option<String>) {
                 }
             }
         }
+    } else if let Some(cmd_line) = content.lines().find(|l| l.starts_with('"') && l.contains("browser-host")) {
+        if let Some(rest) = cmd_line.strip_prefix('"') {
+            if let Some(end) = rest.find('"') {
+                let target = &rest[..end];
+                if !Path::new(target).is_file() {
+                    return (
+                        false,
+                        Some(format!(
+                            "launcher points to missing binary '{}' (run `/browser repair`)",
+                            target
+                        )),
+                    );
+                }
+            }
+        }
     }
     (true, None)
 }

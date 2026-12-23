@@ -2,7 +2,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::task::JoinSet;
 
@@ -491,6 +491,10 @@ impl SshExecutor {
     pub fn build_ssh_command(node: &NodeConfig, timeout_secs: u64) -> Command {
         let mut cmd = Command::new("ssh");
         cmd.kill_on_drop(true);
+        // Never inherit the TUI's controlling terminal stdin (FD 0): otherwise `ssh` steals
+        // mouse scroll escape sequences and keystrokes from crossterm while a remote command runs.
+        cmd.stdin(Stdio::null());
+        cmd.arg("-n");
 
         // Fast failure and multiplexing configurations
         cmd.arg("-o").arg(format!("ConnectTimeout={}", timeout_secs.min(10)));
@@ -585,6 +589,27 @@ impl SshExecutor {
         }
     }
 
+    /// Returns true when a failed remote command indicates sudo needs an interactive password.
+    pub fn is_sudo_password_required(stderr: &str, exit_code: i32) -> bool {
+        if exit_code == 0 {
+            return false;
+        }
+        let lower = stderr.to_ascii_lowercase();
+        lower.contains("a password is required")
+            || lower.contains("no password was provided")
+            || lower.contains("a terminal is required to read the password")
+    }
+
+    /// Builds the remote sudo wrapper prefix: non-interactive `-n` when no password is supplied
+    /// (so NOPASSWD hosts succeed silently), or `-S -p ''` when piping the password via stdin.
+    pub fn build_remote_sudo_command(command: &str, sudo_password: Option<&str>) -> String {
+        if sudo_password.is_some() {
+            format!("sudo -S -p '' -- sh -c {}", shell_quote_single(command))
+        } else {
+            format!("sudo -n -- sh -c {}", shell_quote_single(command))
+        }
+    }
+
     /// Executes a command on a remote node, capturing stdout, stderr, exit code, and execution duration.
     pub async fn execute(
         node: &NodeConfig,
@@ -592,33 +617,101 @@ impl SshExecutor {
         run_sudo: bool,
         timeout_secs: u64,
     ) -> Result<SshOutput> {
+        Self::execute_with_sudo_password(node, command, run_sudo, timeout_secs, None).await
+    }
+
+    /// Executes a command on a remote node, optionally supplying a remote sudo password via stdin
+    /// (`sudo -S -p ''`) without ever exposing it in command arguments or local askpass files.
+    pub async fn execute_with_sudo_password(
+        node: &NodeConfig,
+        command: &str,
+        run_sudo: bool,
+        timeout_secs: u64,
+        sudo_password: Option<&str>,
+    ) -> Result<SshOutput> {
         const MAX_SSH_STREAM_BYTES: u64 = 2 * 1024 * 1024;
         let start = Instant::now();
         let mut cmd = Self::build_ssh_command(node, timeout_secs);
+        let use_sudo = run_sudo || node.sudo;
+        let pipe_sudo_password = use_sudo.then_some(sudo_password).flatten();
 
-        if run_sudo || node.sudo {
-            cmd.arg(format!("sudo -n -- sh -c {}", shell_quote_single(command)));
+        if use_sudo {
+            cmd.arg(Self::build_remote_sudo_command(command, pipe_sudo_password));
         } else {
             cmd.arg(command);
+        }
+        if pipe_sudo_password.is_some() {
+            cmd.stdin(Stdio::piped());
         }
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
         let mut child = cmd.spawn().context("Failed to spawn remote ssh command")?;
 
+        if let Some(pwd) = pipe_sudo_password {
+            if let Some(mut stdin) = child.stdin.take() {
+                let mut payload = String::with_capacity(pwd.len() + 1);
+                payload.push_str(pwd);
+                payload.push('\n');
+                let _ = stdin.write_all(payload.as_bytes()).await;
+                let _ = stdin.flush().await;
+                // Drop stdin immediately so remote commands never hang waiting for EOF.
+            }
+        }
+
         let stdout_handle = child.stdout.take().context("Failed to capture stdout")?;
         let stderr_handle = child.stderr.take().context("Failed to capture stderr")?;
 
+        let decode_bounded = |buf: &[u8]| -> String {
+            // Trim a trailing incomplete UTF-8 sequence caused by the 2 MiB cut.
+            let mut valid = buf.len();
+            let mut start = buf.len().saturating_sub(4);
+            while start < buf.len() && (buf[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
+            while start < buf.len() {
+                match std::str::from_utf8(&buf[start..]) {
+                    Ok(_) => break,
+                    Err(e) => {
+                        if let Some(bad) = e.error_len() {
+                            start += e.valid_up_to() + bad;
+                        } else {
+                            let candidate = start + e.valid_up_to();
+                            if candidate > 0 {
+                                valid = candidate;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&buf[..valid]).to_string()
+        };
+
         let stdout_fut = async {
+            let mut limited = stdout_handle.take(MAX_SSH_STREAM_BYTES);
             let mut buf = Vec::new();
-            let _ = stdout_handle.take(MAX_SSH_STREAM_BYTES).read_to_end(&mut buf).await;
-            String::from_utf8_lossy(&buf).to_string()
+            let _ = limited.read_to_end(&mut buf).await;
+            let mut rest = limited.into_inner();
+            let extra = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await.unwrap_or(0);
+            let mut out = if extra > 0 { decode_bounded(&buf) } else { String::from_utf8_lossy(&buf).to_string() };
+            if extra > 0 {
+                out.push_str("\n... [stdout truncated at 2 MiB]");
+            }
+            out
         };
 
         let stderr_fut = async {
+            let mut limited = stderr_handle.take(MAX_SSH_STREAM_BYTES);
             let mut buf = Vec::new();
-            let _ = stderr_handle.take(MAX_SSH_STREAM_BYTES).read_to_end(&mut buf).await;
-            String::from_utf8_lossy(&buf).to_string()
+            let _ = limited.read_to_end(&mut buf).await;
+            let mut rest = limited.into_inner();
+            let extra = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await.unwrap_or(0);
+            let mut out = if extra > 0 { decode_bounded(&buf) } else { String::from_utf8_lossy(&buf).to_string() };
+            if extra > 0 {
+                out.push_str("\n... [stderr truncated at 2 MiB]");
+            }
+            out
         };
 
         let wait_fut = async {
@@ -660,9 +753,27 @@ impl SshExecutor {
         timeout_secs: u64,
         may_repeat: bool,
     ) -> Result<SshOutput> {
+        Self::execute_retrying_with_sudo_password(node, command, run_sudo, timeout_secs, may_repeat, None).await
+    }
+
+    pub async fn execute_retrying_with_sudo_password(
+        node: &NodeConfig,
+        command: &str,
+        run_sudo: bool,
+        timeout_secs: u64,
+        may_repeat: bool,
+        sudo_password: Option<&str>,
+    ) -> Result<SshOutput> {
         let mut attempt = 0;
         loop {
-            let out = Self::execute(node, command, run_sudo, timeout_secs).await?;
+            let out = Self::execute_with_sudo_password(
+                node,
+                command,
+                run_sudo,
+                timeout_secs,
+                sudo_password,
+            )
+            .await?;
             match out.connection_failure() {
                 Some(failure) if may_retry(failure, may_repeat) && attempt < RETRY_DELAYS_SECS.len() => {
                     tokio::time::sleep(Duration::from_secs(RETRY_DELAYS_SECS[attempt])).await;
@@ -921,6 +1032,7 @@ mod tests {
         let args: Vec<String> = std_cmd.get_args().map(|s| s.to_string_lossy().to_string()).collect();
 
         // Check timeout and strict options
+        assert!(args.contains(&"-n".to_string()));
         assert!(args.contains(&"ConnectTimeout=8".to_string()));
         assert!(args.contains(&"BatchMode=yes".to_string()));
         assert!(args.contains(&"StrictHostKeyChecking=accept-new".to_string()));
@@ -1032,5 +1144,24 @@ mod tests {
         let out = SshExecutor::execute(&closed_port_node(), "rm -rf /tmp/x", false, 10).await.unwrap();
         assert_eq!(out.exit_code, 255, "{}", out.stderr);
         assert_eq!(out.connection_failure(), Some(ConnectionFailure::NotConnected), "{}", out.stderr);
+    }
+
+    #[test]
+    fn remote_sudo_wrapper_and_password_detection() {
+        let non_interactive = SshExecutor::build_remote_sudo_command("systemctl restart nginx", None);
+        assert!(non_interactive.starts_with("sudo -n -- sh -c "), "{non_interactive}");
+
+        let with_pwd = SshExecutor::build_remote_sudo_command("systemctl restart nginx", Some("secret"));
+        assert!(with_pwd.starts_with("sudo -S -p '' -- sh -c "), "{with_pwd}");
+        assert!(!with_pwd.contains("secret"), "password must never appear in ssh command args");
+
+        assert!(SshExecutor::is_sudo_password_required("sudo: a password is required", 1));
+        assert!(SshExecutor::is_sudo_password_required("sudo: no password was provided", 1));
+        assert!(SshExecutor::is_sudo_password_required(
+            "sudo: a terminal is required to read the password",
+            1
+        ));
+        assert!(!SshExecutor::is_sudo_password_required("sudo: a password is required", 0));
+        assert!(!SshExecutor::is_sudo_password_required("Sorry, try again.", 1));
     }
 }

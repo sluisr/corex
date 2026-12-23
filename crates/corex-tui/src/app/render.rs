@@ -10,9 +10,12 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 use corex_core::types::Message;
-use crate::ascii::{render_gradient_logo_adaptive, shorten_model_for_mobile};
+use crate::ascii::{render_gradient_logo_themed, shorten_model_for_mobile};
 use crate::auth_dialog::render_auth_dialog;
-use crate::diff_view::{build_streaming_tool_preview_lines, build_tool_confirmation_lines};
+use crate::diff_view::{
+    approval_dialog_height, build_streaming_tool_preview_lines, build_tool_approval_preview_lines,
+    render_approval_dialog,
+};
 use crate::fleet_dialog::render_fleet_dialog;
 use crate::model_dialog::render_model_dialog;
 use crate::session_dialog::render_session_dialog;
@@ -143,6 +146,8 @@ fn user_line_spans(line: &str, theme: &Theme) -> Vec<Span<'static>> {
 }
 
 static USER_LABEL_OVERRIDE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+static USER_LABEL_COLOR: std::sync::RwLock<Option<ratatui::style::Color>> = std::sync::RwLock::new(None);
+static DISPLAY_PREFS_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A name usable as a label: no spaces or control characters, up to 16 characters.
 pub(crate) fn clean_label(name: &str) -> Option<String> {
@@ -155,6 +160,19 @@ pub(crate) fn set_user_label(name: Option<&str>) {
     if let Ok(mut label) = USER_LABEL_OVERRIDE.write() {
         *label = name.and_then(clean_label);
     }
+    DISPLAY_PREFS_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Sets the colour of the name label from `user_name_color`; `None` keeps the theme accent.
+pub(crate) fn set_user_label_color(color: Option<ratatui::style::Color>) {
+    if let Ok(mut slot) = USER_LABEL_COLOR.write() {
+        *slot = color;
+    }
+    DISPLAY_PREFS_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn user_label_color(theme: &Theme) -> ratatui::style::Color {
+    USER_LABEL_COLOR.read().ok().and_then(|c| *c).unwrap_or(theme.accent_green)
 }
 
 /// The name on the user's messages: `user_name` from settings.json, else the login of whoever
@@ -171,10 +189,11 @@ pub(crate) fn user_label() -> String {
 }
 
 /// Rows of a command/subagent log that stay visible while logs are collapsed.
-const COLLAPSED_LOG_ROWS: usize = 5;
+const COLLAPSED_LOG_ROWS: usize = corex_core::DEFAULT_LOG_PREVIEW_LINES;
 
-/// Appends `rows` as a gutter-prefixed log: all of it when `expanded`, otherwise only the last
-/// `COLLAPSED_LOG_ROWS` behind a `… (+N lines above)` marker.
+/// Appends `rows` as a gutter-prefixed log: all of it when `expanded`, otherwise capped to
+/// `COLLAPSED_LOG_ROWS` visual rows (or `COLLAPSED_DIFF_ROWS` for diffs) behind a `… (+N lines …)`
+/// marker so minified single-line JSON payloads from MCP/shell never flood the viewport.
 fn push_log_tail(
     lines: &mut Vec<Line<'static>>,
     rows: &[&str],
@@ -186,24 +205,37 @@ fn push_log_tail(
     theme: &Theme,
 ) {
     let diff = looks_like_diff(rows);
-    let hidden = if expanded {
-        0
-    } else if diff {
-        rows.len().saturating_sub(COLLAPSED_DIFF_ROWS)
+    let logs_mode = tool_logs_mode();
+    let preview_lines = log_preview_lines();
+    if !expanded && logs_mode == corex_core::LogDisplayMode::Off {
+        return;
+    }
+    let effective_expanded =
+        expanded || logs_mode == corex_core::LogDisplayMode::Full || (!diff && preview_lines == 0);
+    let max_visual = if diff {
+        COLLAPSED_DIFF_ROWS
     } else {
-        rows.len().saturating_sub(COLLAPSED_LOG_ROWS)
+        preview_lines.max(1)
     };
-    let marker = |where_: &str| {
+    let hidden_logical = if effective_expanded {
+        0
+    } else {
+        rows.len().saturating_sub(max_visual)
+    };
+    let marker = |count: usize, where_: &str| {
         Line::from(vec![
             Span::styled(gutter.to_string(), Style::default().fg(dim)),
-            Span::styled(format!("… (+{hidden} lines {where_})"), Style::default().fg(dim)),
+            Span::styled(format!("… (+{count} lines {where_})"), Style::default().fg(dim)),
             Span::styled(" · ctrl+o", Style::default().fg(dim).add_modifier(Modifier::DIM)),
         ])
     };
-    let shown = if diff { &rows[..rows.len() - hidden] } else { &rows[hidden..] };
-    if hidden > 0 && !diff {
-        lines.push(marker("above"));
-    }
+    let shown = if diff {
+        &rows[..rows.len() - hidden_logical]
+    } else {
+        &rows[hidden_logical..]
+    };
+
+    let mut wrapped: Vec<Line<'static>> = Vec::new();
     for row in shown {
         let row = crate::text::expand_tabs(&crate::text::strip_ansi(row)).into_owned();
         let color = match diff {
@@ -213,10 +245,37 @@ fn push_log_tail(
             true if row.starts_with("@@") => theme.accent_cyan,
             _ => text,
         };
-        lines.extend(crate::markdown::wrap_spans(vec![Span::styled(row, Style::default().fg(color))], width, gutter));
+        wrapped.extend(crate::markdown::wrap_spans(
+            vec![Span::styled(row, Style::default().fg(color))],
+            width,
+            gutter,
+        ));
     }
-    if hidden > 0 && diff {
-        lines.push(marker("below"));
+
+    if effective_expanded {
+        lines.extend(wrapped);
+        return;
+    }
+
+    let extra_wrapped = wrapped.len().saturating_sub(max_visual);
+    if diff {
+        lines.extend(wrapped.into_iter().take(max_visual));
+        let total_hidden = hidden_logical + extra_wrapped;
+        if total_hidden > 0 {
+            lines.push(marker(total_hidden, "below"));
+        }
+    } else if hidden_logical == 0 && extra_wrapped > 0 {
+        // Few logical lines that wrapped into many visual rows (e.g. minified MCP JSON error):
+        // keep the head so the error code/message stays readable and fold the tail behind ctrl+o.
+        lines.extend(wrapped.into_iter().take(max_visual));
+        lines.push(marker(extra_wrapped, "below"));
+    } else {
+        let total_hidden = hidden_logical + extra_wrapped;
+        if total_hidden > 0 {
+            lines.push(marker(total_hidden, "above"));
+        }
+        let skip = wrapped.len().saturating_sub(max_visual);
+        lines.extend(wrapped.into_iter().skip(skip));
     }
 }
 
@@ -234,12 +293,83 @@ pub(crate) const DEFAULT_EDIT_DIFF_LINES: usize = 15;
 static EDIT_DIFF_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// `0` shows the whole diff.
 static EDIT_DIFF_LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DEFAULT_EDIT_DIFF_LINES);
+/// 0 = Off, 1 = Compact, 2 = Full
+static TOOL_LOGS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+/// `0` shows all rows when `tool_logs == compact`.
+static LOG_PREVIEW_LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(COLLAPSED_LOG_ROWS);
+/// 0 = Off, 1 = Collapsed, 2 = Expanded
+static THINKING_DISPLAY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+static SHOW_WEB_ACTIVITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn tool_logs_mode() -> corex_core::LogDisplayMode {
+    match TOOL_LOGS_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => corex_core::LogDisplayMode::Off,
+        2 => corex_core::LogDisplayMode::Full,
+        _ => corex_core::LogDisplayMode::Compact,
+    }
+}
+
+fn log_preview_lines() -> usize {
+    LOG_PREVIEW_LINES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn thinking_display_mode() -> corex_core::ThinkingDisplayMode {
+    match THINKING_DISPLAY_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => corex_core::ThinkingDisplayMode::Off,
+        2 => corex_core::ThinkingDisplayMode::Expanded,
+        _ => corex_core::ThinkingDisplayMode::Collapsed,
+    }
+}
+
+fn show_web_activity() -> bool {
+    SHOW_WEB_ACTIVITY.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Applies `edit_diff` / `edit_diff_lines` from settings.json to the renderer.
 pub(crate) fn set_edit_diff(enabled: bool, lines: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     EDIT_DIFF_ENABLED.store(enabled, Relaxed);
     EDIT_DIFF_LINES.store(lines, Relaxed);
+    DISPLAY_PREFS_VERSION.fetch_add(1, Relaxed);
+}
+
+/// Applies all Display & Visualizer preferences from `Config` to the TUI renderer.
+pub(crate) fn set_display_prefs(cfg: &corex_core::config::Config) {
+    use std::sync::atomic::Ordering::Relaxed;
+    set_edit_diff(cfg.edit_diff, cfg.edit_diff_lines);
+    TOOL_LOGS_MODE.store(
+        match cfg.tool_logs {
+            corex_core::LogDisplayMode::Off => 0,
+            corex_core::LogDisplayMode::Compact => 1,
+            corex_core::LogDisplayMode::Full => 2,
+        },
+        Relaxed,
+    );
+    LOG_PREVIEW_LINES.store(cfg.log_preview_lines, Relaxed);
+    THINKING_DISPLAY_MODE.store(
+        match cfg.thinking_display {
+            corex_core::ThinkingDisplayMode::Off => 0,
+            corex_core::ThinkingDisplayMode::Collapsed => 1,
+            corex_core::ThinkingDisplayMode::Expanded => 2,
+        },
+        Relaxed,
+    );
+    SHOW_WEB_ACTIVITY.store(cfg.show_web_activity, Relaxed);
+    DISPLAY_PREFS_VERSION.fetch_add(1, Relaxed);
+}
+
+/// Compact cache key capturing all renderer-global display toggles plus per-app thinking expansion.
+fn display_prefs_fingerprint(thinking_expanded: bool) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ver = DISPLAY_PREFS_VERSION.load(Relaxed);
+    let flags = (u64::from(EDIT_DIFF_ENABLED.load(Relaxed)))
+        | ((TOOL_LOGS_MODE.load(Relaxed) as u64) << 1)
+        | ((THINKING_DISPLAY_MODE.load(Relaxed) as u64) << 3)
+        | (u64::from(SHOW_WEB_ACTIVITY.load(Relaxed)) << 5)
+        | (u64::from(thinking_expanded) << 6)
+        | ((EDIT_DIFF_LINES.load(Relaxed) as u64 & 0x3FF) << 7)
+        | ((LOG_PREVIEW_LINES.load(Relaxed) as u64 & 0x3FF) << 17);
+    (ver << 27) ^ flags
 }
 
 /// True when a file-editing tool reports that the change landed; a failure draws no diff.
@@ -249,8 +379,8 @@ fn edit_result_landed(content: &str) -> bool {
         .any(|prefix| content.starts_with(prefix))
 }
 
-/// Draws the change behind an edit, so the code that moved stays in the conversation instead of
-/// collapsing to its one-line result. All of it with Ctrl+O (`expanded`).
+/// Draws the change behind an edit on the column-4 output spine, so the code that moved stays
+/// readable in the conversation instead of collapsing to its one-line result. All of it with Ctrl+O.
 fn push_edit_diff(
     lines: &mut Vec<Line<'static>>,
     tool_name: &str,
@@ -270,45 +400,254 @@ fn push_edit_diff(
     let limit = EDIT_DIFF_LINES.load(Relaxed);
     let shown = if expanded || limit == 0 { rows.len() } else { rows.len().min(limit) };
     for row in &rows[..shown] {
-        // The marker decides the colour, so what the edit dropped is painted as prominently as
-        // what it added instead of blending into the context: the same language as the legacy
-        // `Successfully edited` preview right above.
         let line = match row {
             DiffRow::File(path) => Line::from(vec![
-                Span::styled("      ", Style::default()),
+                Span::raw("    "),
                 Span::styled(
                     format!("▸ {}", format_relative_path(path)),
                     Style::default().fg(theme.accent_blue).add_modifier(Modifier::BOLD),
                 ),
             ]),
             DiffRow::Hunk(text) => Line::from(vec![
-                Span::styled("      ", Style::default()),
+                Span::raw("    "),
                 Span::styled(crate::app::formatting::hunk_label(text), Style::default().fg(theme.muted)),
             ]),
-            DiffRow::Added(body) => Line::from(vec![
-                Span::styled("      + ", Style::default().fg(theme.diff_added_fg).add_modifier(Modifier::BOLD)),
-                Span::styled(body.clone(), Style::default().fg(theme.diff_added_fg)),
-            ]),
-            DiffRow::Removed(body) => Line::from(vec![
-                Span::styled("      - ", Style::default().fg(theme.diff_removed_fg).add_modifier(Modifier::BOLD)),
-                Span::styled(body.clone(), Style::default().fg(theme.diff_removed_fg)),
-            ]),
-            DiffRow::Context(body) => Line::from(vec![
-                Span::styled("        ", Style::default().fg(theme.dark_gray)),
-                Span::styled(body.clone(), Style::default().fg(theme.gray)),
-            ]),
+            DiffRow::Added(body) => {
+                let clean = crate::text::expand_tabs(&crate::text::strip_ansi(body)).into_owned();
+                Line::from(vec![
+                    Span::styled("    + ", Style::default().fg(theme.diff_added_fg).add_modifier(Modifier::BOLD)),
+                    Span::styled(clean, Style::default().fg(theme.diff_added_fg)),
+                ])
+            }
+            DiffRow::Removed(body) => {
+                let clean = crate::text::expand_tabs(&crate::text::strip_ansi(body)).into_owned();
+                Line::from(vec![
+                    Span::styled("    - ", Style::default().fg(theme.diff_removed_fg).add_modifier(Modifier::BOLD)),
+                    Span::styled(clean, Style::default().fg(theme.diff_removed_fg)),
+                ])
+            }
+            DiffRow::Context(body) => {
+                let clean = crate::text::expand_tabs(&crate::text::strip_ansi(body)).into_owned();
+                Line::from(vec![
+                    Span::styled("      ", Style::default().fg(theme.dark_gray)),
+                    Span::styled(clean, Style::default().fg(theme.gray)),
+                ])
+            }
         };
-        // A long source line wraps under its own marker instead of running off the screen.
-        lines.extend(crate::markdown::wrap_spans_with_indent(line.spans, width, "", "        "));
+        lines.extend(crate::markdown::wrap_spans_with_indent(line.spans, width, "", "      "));
     }
     if shown < rows.len() {
         lines.push(Line::from(vec![
-            Span::styled("      ", Style::default()),
+            Span::raw("    "),
             Span::styled(
-                format!("… (+{} lines, Ctrl+O for the full patch)", rows.len() - shown),
+                format!("… (+{} lines below)", rows.len() - shown),
+                Style::default().fg(theme.muted),
+            ),
+            Span::styled(" · Ctrl+O", Style::default().fg(theme.dark_gray).add_modifier(Modifier::DIM)),
+        ]));
+    }
+}
+
+/// Concise 1-line summary for read/search/directory/web inspection tools while logs are collapsed,
+/// preventing large file bodies and search payloads from flooding the chat viewport.
+fn summarize_inspection_output(
+    canon_tool: Option<&str>,
+    raw_lines: &[&str],
+) -> Option<String> {
+    let tool = canon_tool?;
+    let count = raw_lines.len();
+    if count <= 1 {
+        return None;
+    }
+    match tool {
+        "read_file" => {
+            let parse_line_num = |line: &str| -> Option<usize> {
+                let (left, _) = line.split_once(" | ")?;
+                left.trim().parse::<usize>().ok()
+            };
+            let first_n = raw_lines.first().and_then(|l| parse_line_num(l))?;
+            let last_n = raw_lines
+                .iter()
+                .rev()
+                .find_map(|l| parse_line_num(l))
+                .unwrap_or(first_n + count.saturating_sub(1));
+            let read_count = last_n.saturating_sub(first_n) + 1;
+            if first_n <= 1 {
+                Some(format!("Read {read_count} lines"))
+            } else {
+                Some(format!("Read lines {first_n}–{last_n}"))
+            }
+        }
+        "read_many_files" => {
+            let files = raw_lines
+                .iter()
+                .filter(|l| l.starts_with("--- ") && l.ends_with(" ---"))
+                .count();
+            if files > 0 {
+                Some(format!("Read {files} files ({count} lines)"))
+            } else {
+                Some(format!("Read {count} lines"))
+            }
+        }
+        "list_directory" | "ls" => Some(format!("Listed {count} entries")),
+        "glob" => Some(format!("Found {count} paths")),
+        "grep_search" | "grep" => Some(format!("Matched {count} lines")),
+        "web_search" | "google_web_search" => Some(format!("Search results ({count} lines)")),
+        "web_fetch" if !looks_like_diff(raw_lines) => {
+            Some(format!("Fetched content ({count} lines)"))
+        }
+        "read_document" | "get_internal_docs" | "search_sessions" => {
+            Some(format!("Loaded {count} lines"))
+        }
+        _ => None,
+    }
+}
+
+/// Draws the numbered preview an `edit` result carries under its header line. Honours
+/// `edit_diff` / `edit_diff_lines` (the `minimal` preset turns it off); Ctrl+O shows all of it.
+fn push_edit_preview<'a>(
+    lines: &mut Vec<Line<'static>>,
+    rows: impl Iterator<Item = &'a str>,
+    expanded: bool,
+    width: usize,
+    theme: &Theme,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !expanded && !EDIT_DIFF_ENABLED.load(Relaxed) {
+        return;
+    }
+    let rows: Vec<&str> = rows.filter(|r| !r.is_empty()).collect();
+    let limit = EDIT_DIFF_LINES.load(Relaxed);
+    let shown = if expanded || limit == 0 { rows.len() } else { rows.len().min(limit) };
+    for row in &rows[..shown] {
+        let clean_row = crate::text::expand_tabs(&crate::text::strip_ansi(row)).into_owned();
+        let (marker, body) = match clean_row.chars().next() {
+            Some(marker @ ('-' | '+' | ' ')) => (marker, &clean_row[1..]),
+            _ => (' ', clean_row.as_str()),
+        };
+        let (marker_style, text_style, gutter_style) = match marker {
+            '-' => (
+                Style::default().fg(theme.diff_removed_fg).add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.diff_removed_fg),
+                Style::default().fg(theme.diff_removed_fg),
+            ),
+            '+' => (
+                Style::default().fg(theme.diff_added_fg).add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.diff_added_fg),
+                Style::default().fg(theme.diff_added_fg),
+            ),
+            _ => (
+                Style::default(),
+                Style::default().fg(theme.gray),
                 Style::default().fg(theme.dark_gray),
             ),
+        };
+        let mut spans = vec![Span::styled(format!("    {} ", marker), marker_style)];
+        if let Some((num, code)) = body.split_once('|') {
+            spans.push(Span::styled(num.to_string(), gutter_style));
+            spans.push(Span::styled("│", gutter_style));
+            spans.push(Span::styled(code.to_string(), text_style));
+        } else {
+            spans.push(Span::styled(body.to_string(), text_style));
+        }
+        lines.extend(crate::markdown::wrap_spans_with_indent(spans, width, "", "      "));
+    }
+    if shown < rows.len() {
+        lines.push(Line::from(vec![
+            Span::raw("    "),
+            Span::styled(format!("… (+{} lines below)", rows.len() - shown), Style::default().fg(theme.muted)),
+            Span::styled(" · Ctrl+O", Style::default().fg(theme.dark_gray).add_modifier(Modifier::DIM)),
         ]));
+    }
+}
+
+/// The result of a file read/write/listing folded into a few words that ride on the call's own
+/// row (`read app.rs  ✓ 120 lines`), instead of a second row echoing the path. `None` keeps the
+/// full rendering: errors, unknown formats, and every tool whose output is worth reading.
+fn inline_result_summary(canon_tool: &str, content: &str) -> Option<String> {
+    let content = content.trim();
+    if content.is_empty() || content.starts_with("Error") || content.starts_with("Failed") {
+        return None;
+    }
+    let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+    match canon_tool {
+        "read_file" => {
+            if content == "(Empty file)" {
+                return Some("empty file".to_string());
+            }
+            if content.starts_with("[Binary file:") {
+                return Some("binary file".to_string());
+            }
+            let numbered: Vec<usize> = content
+                .lines()
+                .filter_map(|l| l.split_once(" | ").and_then(|(n, _)| n.trim().parse().ok()))
+                .collect();
+            let (first, last) = (*numbered.first()?, *numbered.last()?);
+            let total = content
+                .rsplit_once("[Showing lines ")
+                .and_then(|(_, rest)| rest.split_once(" of "))
+                .and_then(|(_, rest)| rest.split(['.', ']']).next()?.trim().parse::<usize>().ok());
+            Some(match total {
+                Some(total) => format!("lines {first}–{last} of {total}"),
+                None if first <= 1 => count(last, "line", "lines"),
+                None => format!("lines {first}–{last}"),
+            })
+        }
+        "write_file" => {
+            let verb = if content.starts_with("Successfully created ") {
+                "new"
+            } else if content.starts_with("Successfully updated ") {
+                "updated"
+            } else {
+                return None;
+            };
+            let (_, stats) = content.rsplit_once('(')?;
+            let stats: Vec<&str> = stats
+                .trim_end_matches('.')
+                .trim_end_matches(')')
+                .split(", ")
+                .filter(|p| !p.starts_with("previous size"))
+                .collect();
+            Some(format!("{verb} · {}", stats.join(" · ")))
+        }
+        "list_directory" | "ls" => {
+            if content.contains("(Directory is empty)") {
+                return Some("empty".to_string());
+            }
+            let capped = content
+                .rsplit_once("[Showing 150 of ")
+                .and_then(|(_, rest)| rest.split_whitespace().next()?.parse::<usize>().ok());
+            let listed = content.lines().skip(1).filter(|l| !l.trim().is_empty() && !l.starts_with("...")).count();
+            Some(count(capped.unwrap_or(listed), "entry", "entries"))
+        }
+        "glob" => {
+            if content.starts_with("No matching files") {
+                return Some("no matches".to_string());
+            }
+            let found = content.strip_prefix("Found ")?.split_whitespace().next()?;
+            let n: usize = found.trim_end_matches('+').parse().ok()?;
+            let plus = if found.ends_with('+') { "+" } else { "" };
+            Some(format!("{}{plus}", count(n, "file", "files")))
+        }
+        "edit" => {
+            let header = content.lines().next()?.strip_prefix("Successfully edited ")?;
+            let Some(at) = header.rfind(" (line") else { return Some("edited".to_string()) };
+            let span = header[at + 2..].split(')').next()?;
+            Some(span.replace('-', "–"))
+        }
+        "write_todos" if content.starts_with("Checklist updated") => Some("updated".to_string()),
+        _ => None,
+    }
+}
+
+/// Paints a command row as a full-width, softly shaded bar so it never reads as prose.
+fn tint_command_row(row: &mut Line<'static>, width: usize, theme: &Theme) {
+    let used = row.width();
+    if used < width {
+        row.spans.push(Span::raw(" ".repeat(width - used)));
+    }
+    for span in &mut row.spans {
+        span.style = span.style.bg(theme.code_bg);
     }
 }
 
@@ -390,8 +729,11 @@ fn looks_like_markdown(text: &str) -> bool {
 enum SystemNotice {
     InfoCard,
     TaskDone,
+    TaskWaitingInput,
+    ScheduleFired,
     SubagentDone,
     UserShell,
+    Permission,
     ModelChange,
     Error,
     Checkpoint,
@@ -407,10 +749,18 @@ impl SystemNotice {
             Self::InfoCard
         } else if first.starts_with("TASK_DONE|") || first.starts_with("[TASK FINISHED]") {
             Self::TaskDone
+        } else if first.starts_with("TASK_WAITING_INPUT|") {
+            Self::TaskWaitingInput
+        } else if first.starts_with("SCHEDULE_FIRED|") {
+            Self::ScheduleFired
         } else if first.starts_with("SUBAGENT_DONE|") || first.starts_with("SUBAGENTDONE|") {
             Self::SubagentDone
         } else if first.starts_with("USER_SHELL|") {
             Self::UserShell
+        } else if first.starts_with("Allowed for this session:")
+            || first.starts_with("Added to ~/.corex/settings.json allowed_commands:")
+        {
+            Self::Permission
         } else if first.starts_with("Activated ") || first.starts_with("Switched ") {
             Self::ModelChange
         } else if first.starts_with("Error") || first.starts_with("Failed") {
@@ -428,7 +778,14 @@ impl SystemNotice {
 
     /// Background-work completion badges stack tightly, without a blank row between them.
     fn is_completion_badge(self) -> bool {
-        matches!(self, Self::TaskDone | Self::SubagentDone)
+        matches!(
+            self,
+            Self::TaskDone
+                | Self::TaskWaitingInput
+                | Self::ScheduleFired
+                | Self::SubagentDone
+                | Self::Permission
+        )
     }
 }
 
@@ -483,7 +840,7 @@ pub fn format_system_message(text: &str, theme: &Theme, content_max_width: usize
         let (icon, icon_color, status_text, status_color) = if is_stopped {
             ("  ■ ", theme.warning, "stopped".to_string(), theme.warning)
         } else if is_ok {
-            ("  ✓ ", theme.success, "finished (exit 0)".to_string(), theme.success)
+            ("  · ", theme.success, "finished (exit 0)".to_string(), theme.success)
         } else {
             let label = format!("finished (exit {})", exit_code_str);
             ("  ✕ ", theme.error, label, theme.error)
@@ -511,6 +868,81 @@ pub fn format_system_message(text: &str, theme: &Theme, content_max_width: usize
         return lines;
     }
 
+    if notice == SystemNotice::TaskWaitingInput {
+        let parts: Vec<&str> = first_line.split('|').collect();
+        let pid = parts.get(1).copied().unwrap_or("?");
+        let elapsed = parts.get(2).copied().unwrap_or("");
+        let reason = parts.get(3).copied().unwrap_or("").trim();
+        let mut badge = vec![
+            Span::styled("  · ", Style::default().fg(theme.warning)),
+            Span::styled(format!("[bg:{pid}] "), Style::default().fg(muted_tag)),
+            Span::styled("waiting for input", Style::default().fg(theme.warning)),
+        ];
+        if !elapsed.trim().is_empty() {
+            badge.push(Span::styled(format!(" ({})", elapsed.trim()), Style::default().fg(muted_dim)));
+        }
+        if !reason.is_empty() {
+            badge.push(Span::styled(format!(" · {reason}"), Style::default().fg(muted_text)));
+        }
+        lines.push(Line::from(badge));
+
+        let tail: Vec<&str> = raw_lines
+            .iter()
+            .skip(1)
+            .copied()
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty()
+                    && !t.starts_with("Task output stabilized")
+                    && !t.starts_with("Use 'manage_task'")
+            })
+            .collect();
+        push_log_tail(&mut lines, &tail, logs_expanded, content_max_width, "    │ ", muted_text, muted_dim, theme);
+        return lines;
+    }
+
+    if notice == SystemNotice::ScheduleFired {
+        let parts: Vec<&str> = first_line.split('|').collect();
+        let id = parts.get(1).copied().unwrap_or("schedule");
+        let kind = parts.get(2).copied().unwrap_or("TIMER").to_lowercase();
+        let iteration = parts.get(3).copied().unwrap_or("").trim();
+        let human = parts.get(4).copied().unwrap_or("");
+        let mut badge = vec![
+            Span::styled("  · ", Style::default().fg(theme.accent_purple)),
+            Span::styled(format!("[{kind}:{id}] "), Style::default().fg(muted_tag)),
+            Span::styled("triggered", Style::default().fg(theme.accent_purple)),
+        ];
+        if !iteration.is_empty() && (kind == "cron" || iteration != "1") {
+            badge.push(Span::styled(format!(" #{iteration}"), Style::default().fg(muted_dim)));
+        }
+        if !human.trim().is_empty() {
+            badge.push(Span::styled(format!(" · {}", human.trim()), Style::default().fg(muted_dim)));
+        }
+        lines.push(Line::from(badge));
+        for prompt_line in raw_lines.iter().skip(1).map(|l| l.trim()).filter(|l| !l.is_empty()) {
+            let spans = vec![Span::styled(prompt_line.to_string(), Style::default().fg(muted_text))];
+            lines.extend(crate::markdown::wrap_spans_with_indent(spans, content_max_width, "    ", "    "));
+        }
+        return lines;
+    }
+
+    if notice == SystemNotice::Permission {
+        let (scope, rule) = if let Some(rest) = first_line.strip_prefix("Allowed for this session:") {
+            ("session", rest.trim())
+        } else if let Some(rest) = first_line.strip_prefix("Added to ~/.corex/settings.json allowed_commands:") {
+            ("saved", rest.trim())
+        } else {
+            ("allow", first_line)
+        };
+        let spans = vec![
+            Span::styled("  ✓ ", Style::default().fg(theme.success)),
+            Span::styled(format!("[allow · {scope}] "), Style::default().fg(muted_tag)),
+            Span::styled(rule.to_string(), Style::default().fg(muted_text)),
+        ];
+        lines.extend(crate::markdown::wrap_spans_with_indent(spans, content_max_width, "", "    "));
+        return lines;
+    }
+
     if notice == SystemNotice::UserShell {
         let parts: Vec<&str> = first_line.split('|').collect();
         let code = parts.get(1).copied().unwrap_or("0");
@@ -521,21 +953,29 @@ pub fn format_system_message(text: &str, theme: &Theme, content_max_width: usize
 
         let args = serde_json::json!({ "command": command.join("\n") }).to_string();
         let spans = format_tool_call_spans("run_shell_command", &args, theme, logs_expanded);
-        let hang = " ".repeat(4 + spans.first().map_or(0, |s| s.width()));
         for (i, group) in split_spans_at_newlines(spans).into_iter().enumerate() {
-            let lead = if i == 0 { "  ! " } else { "    " };
-            let mut wrapped = crate::markdown::wrap_spans_with_indent(group, content_max_width, "", &hang);
-            if let Some(first) = wrapped.first_mut() {
-                first.spans.insert(0, Span::styled(lead, Style::default().fg(theme.accent_yellow).add_modifier(Modifier::BOLD)));
+            let first_indent = if i == 0 { "" } else { "    " };
+            let mut row_spans = Vec::new();
+            if i == 0 {
+                row_spans.push(Span::styled(
+                    "  ! ",
+                    Style::default().fg(theme.accent_yellow).add_modifier(Modifier::BOLD),
+                ));
             }
-            lines.extend(wrapped);
+            row_spans.extend(group);
+            lines.extend(crate::markdown::wrap_spans_with_indent(
+                row_spans,
+                content_max_width,
+                first_indent,
+                "      ",
+            ));
         }
 
         let (icon, color, status) = match code {
-            "0" => ("  ✓ ", theme.success, "you ran it (exit 0)".to_string()),
-            "stopped" => ("  ■ ", theme.warning, "you stopped it (Esc)".to_string()),
-            "error" => ("  ✕ ", theme.error, "could not run".to_string()),
-            other => ("  ✕ ", theme.error, format!("you ran it (exit {other})")),
+            "0" => ("    · ", theme.success, "you ran it (exit 0)".to_string()),
+            "stopped" => ("    ■ ", theme.warning, "you stopped it (Esc)".to_string()),
+            "error" => ("    ✕ ", theme.error, "could not run".to_string()),
+            other => ("    ✕ ", theme.error, format!("you ran it (exit {other})")),
         };
         let mut status_spans = vec![Span::styled(icon, Style::default().fg(color)), Span::styled(status, Style::default().fg(color))];
         if !duration.is_empty() {
@@ -673,6 +1113,46 @@ pub fn format_system_message(text: &str, theme: &Theme, content_max_width: usize
         return lines;
     }
 
+    if let Some((tag, tag_color, body)) = first_line
+        .strip_prefix("Web search: ")
+        .map(|b| ("web ", theme.accent_cyan, b))
+        .or_else(|| first_line.strip_prefix("Image search").map(|b| ("web ", theme.accent_cyan, b.trim_start())))
+        .or_else(|| first_line.strip_prefix("Opened ").map(|b| ("fetch ", theme.accent_cyan, b)))
+        .or_else(|| first_line.strip_prefix("Read ").map(|b| ("fetch ", theme.accent_cyan, b)))
+        .or_else(|| first_line.strip_prefix("Searched ").map(|b| ("find ", theme.accent_blue, b)))
+    {
+        let (main, outcome) = match body.rsplit_once(" — ") {
+            Some((left, right)) => (left.trim(), Some(right.trim())),
+            None => (body.trim(), None),
+        };
+        let shown_main = if main.is_empty() {
+            "image search".to_string()
+        } else if logs_expanded {
+            main.to_string()
+        } else {
+            corex_core::truncate_ellipsis(main, 88)
+        };
+        let header_spans = vec![
+            Span::raw("  "),
+            Span::styled(tag, Style::default().fg(tag_color).add_modifier(Modifier::BOLD)),
+            Span::styled(shown_main, Style::default().fg(theme.foreground)),
+        ];
+        lines.extend(crate::markdown::wrap_spans_with_indent(header_spans, content_max_width, "", "      "));
+        if let Some(res) = outcome.filter(|s| !s.is_empty()) {
+            let is_err = matches!(res, "unavailable" | "url_not_accessible" | "url_not_allowed" | "failed");
+            let (icon, icon_color, text_color) = if is_err {
+                ("    ✕ ", theme.error, theme.error)
+            } else {
+                ("    ✓ ", theme.success, theme.gray)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(icon, Style::default().fg(icon_color)),
+                Span::styled(res.to_string(), Style::default().fg(text_color)),
+            ]));
+        }
+        return lines;
+    }
+
     if looks_like_markdown(text) {
         return crate::markdown::render_markdown(text, theme, content_max_width);
     }
@@ -753,7 +1233,6 @@ pub fn render_single_message_with_pending_and_thinking(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_message_lines(
     _msg_idx: usize,
     msg: &Message,
@@ -786,7 +1265,7 @@ pub fn render_message_lines(
                     (
                         vec![
                             Span::styled("[", Style::default().fg(theme.border_dim)),
-                            Span::styled(name.clone(), Style::default().fg(theme.accent_green).add_modifier(Modifier::BOLD)),
+                            Span::styled(name.clone(), Style::default().fg(user_label_color(theme)).add_modifier(Modifier::BOLD)),
                             Span::styled("] ", Style::default().fg(theme.border_dim)),
                         ]
                         .into_iter()
@@ -805,24 +1284,24 @@ pub fn render_message_lines(
         "assistant" => {
             if let Some(ref cot) = msg.reasoning_content {
                 let trimmed_cot = cot.trim();
-                if !trimmed_cot.is_empty() {
-                    if thinking_expanded {
+                let think_mode = thinking_display_mode();
+                let show_thought = thinking_expanded || think_mode != corex_core::ThinkingDisplayMode::Off;
+                if !trimmed_cot.is_empty() && show_thought {
+                    if thinking_expanded || think_mode == corex_core::ThinkingDisplayMode::Expanded {
                         lines.push(Line::from(vec![
-                            Span::styled("  ▾ ", Style::default().fg(theme.accent_purple)),
-                            Span::styled("Thought ", Style::default().fg(theme.accent_purple).add_modifier(Modifier::BOLD)),
-                            Span::styled("(Ctrl+T to collapse)", Style::default().fg(theme.dark_gray)),
+                            Span::styled("  ▾ ", Style::default().fg(theme.gray)),
+                            Span::styled("thought", Style::default().fg(theme.gray)),
                         ]));
                         for cot_line in trimmed_cot.lines() {
                             let clean = cot_line.replace('\t', "    ");
-                            let spans = vec![Span::styled(clean, Style::default().fg(theme.gray).add_modifier(Modifier::ITALIC))];
-                            lines.extend(crate::markdown::wrap_spans(spans, content_max_width, "    │ "));
+                            let spans = vec![Span::styled(clean, Style::default().fg(theme.gray))];
+                            lines.extend(crate::markdown::wrap_spans(spans, content_max_width, "    "));
                         }
                         lines.push(Line::from(""));
                     } else {
                         lines.push(Line::from(vec![
-                            Span::styled("  · ", Style::default().fg(theme.accent_purple)),
-                            Span::styled("Thought ", Style::default().fg(theme.accent_purple)),
-                            Span::styled("(Ctrl+T to expand)", Style::default().fg(theme.dark_gray)),
+                            Span::styled("  · ", Style::default().fg(theme.gray)),
+                            Span::styled("thought", Style::default().fg(theme.gray)),
                         ]));
                         lines.push(Line::from(""));
                     }
@@ -830,12 +1309,23 @@ pub fn render_message_lines(
             }
 
             if let Some(text) = msg.text_content() {
-                let mut md_lines = crate::markdown::render_markdown_with_copy(text, theme, content_max_width, copy_buttons);
-                md_lines.push(Line::from(""));
-                lines.extend(md_lines);
+                if !text.trim().is_empty() {
+                    let mut md_lines = crate::markdown::render_markdown_with_copy(text, theme, content_max_width, copy_buttons);
+                    md_lines.push(Line::from(""));
+                    lines.extend(md_lines);
+                }
             }
 
             if let Some(ref calls) = msg.tool_calls {
+                let live_in_flight = answers.is_some()
+                    && calls.iter().any(|c| {
+                        let is_pending = pending_conf
+                            .is_some_and(|p| p.calls.iter().any(|pc| pc.id == c.id));
+                        !is_pending && answers.is_some_and(|a| !a.contains_key(c.id.as_str()))
+                    });
+                let mut trailing_unanswered = false;
+                // A run of one-line file rows reads as a block: one gap after it, none inside.
+                let mut inline_gap = false;
                 for call in calls {
                     if let Some(pending) = pending_conf {
                         if pending.calls.iter().any(|c| c.id == call.id) {
@@ -843,15 +1333,57 @@ pub fn render_message_lines(
                         }
                     }
 
-                    let spans = format_tool_call_spans(&call.function.name, &call.function.arguments, theme, logs_expanded);
+                    let mut spans = format_tool_call_spans(&call.function.name, &call.function.arguments, theme, logs_expanded);
                     let hang = " ".repeat(2 + spans.first().map_or(0, |s| s.width()));
+                    let canon_call = corex_tools::grouped::canonical_name_raw(&call.function.name, &call.function.arguments);
+                    let answer = answers.and_then(|a| a.get(call.id.as_str()));
+                    let inline = (!logs_expanded && tool_logs_mode() != corex_core::LogDisplayMode::Full)
+                        .then(|| answer.and_then(|a| a.text_content()))
+                        .flatten()
+                        .and_then(|content| inline_result_summary(&canon_call, content));
+                    if let Some(summary) = inline {
+                        spans.push(Span::styled("  ✓ ", Style::default().fg(theme.success)));
+                        spans.push(Span::styled(summary, Style::default().fg(theme.muted)));
+                        for group in split_spans_at_newlines(spans) {
+                            lines.extend(crate::markdown::wrap_spans_with_indent(group, content_max_width, "  ", &hang));
+                        }
+                        if canon_call == "edit" {
+                            let content = answer.and_then(|a| a.text_content()).unwrap_or("");
+                            let before = lines.len();
+                            push_edit_preview(&mut lines, content.lines().skip(1), false, content_max_width, theme);
+                            if lines.len() > before {
+                                // A diff is a block of its own: keep air below it.
+                                lines.push(Line::from(""));
+                                inline_gap = false;
+                                trailing_unanswered = false;
+                                continue;
+                            }
+                        }
+                        trailing_unanswered = false;
+                        inline_gap = true;
+                        continue;
+                    }
+                    if std::mem::take(&mut inline_gap) {
+                        lines.push(Line::from(""));
+                    }
+                    let is_command = matches!(
+                        canon_call.as_str(),
+                        "run_shell_command" | "shell" | "run_command" | "fleet_run_command" | "fleet_broadcast_command"
+                    );
                     for group in split_spans_at_newlines(spans) {
-                        lines.extend(crate::markdown::wrap_spans_with_indent(group, content_max_width, "  ", &hang));
+                        let mut wrapped = crate::markdown::wrap_spans_with_indent(group, content_max_width, "  ", &hang);
+                        if is_command {
+                            for row in &mut wrapped {
+                                tint_command_row(row, content_max_width, theme);
+                            }
+                        }
+                        lines.extend(wrapped);
                     }
 
                     // Its output rides right under the call: a batch of reads then reads in the
                     // order the model asked for them, not in the order they happened to finish.
-                    if let Some(answer) = answers.and_then(|a| a.get(call.id.as_str())) {
+                    if let Some(answer) = answer {
+                        trailing_unanswered = false;
                         lines.extend(render_message_lines(
                             _msg_idx,
                             answer,
@@ -865,7 +1397,16 @@ pub fn render_message_lines(
                             copy_buttons,
                             None,
                         ));
+                    } else if live_in_flight {
+                        trailing_unanswered = true;
+                        lines.push(Line::from(vec![
+                            Span::styled("    · ", Style::default().fg(theme.accent_cyan)),
+                            Span::styled("running…", Style::default().fg(theme.muted)),
+                        ]));
                     }
+                }
+                if trailing_unanswered || inline_gap {
+                    lines.push(Line::from(""));
                 }
             }
         }
@@ -880,10 +1421,13 @@ pub fn render_message_lines(
             let is_last_tool = next_msg.map(|m| m.role.as_str() != "tool").unwrap_or(true);
 
             let tool_name = tool_call.map(|(name, _)| name).or(msg.name.as_deref());
+            let canon_tool = tool_call
+                .map(|(n, a)| corex_tools::grouped::canonical_name_raw(n, a))
+                .or_else(|| msg.name.clone());
 
             // Skills are internal procedural knowledge loaded for the AI — suppress raw log dumping.
             // The name is authoritative; the prefixes only cover sessions saved without it.
-            let is_skill = match tool_name {
+            let is_skill = match canon_tool.as_deref().or(tool_name) {
                 Some(name) => name == "activate_skill",
                 None => content.starts_with("---\nname:") || content.starts_with("# Corex — "),
             };
@@ -910,10 +1454,10 @@ pub fn render_message_lines(
             if let Some(rest) = denial {
                 let mut line_spans = vec![
                     Span::styled("    ✕ ", Style::default().fg(theme.error)),
-                    Span::styled("Execution declined by user", Style::default().fg(theme.gray)),
+                    Span::styled("Execution declined by user", Style::default().fg(theme.muted)),
                 ];
                 if let Some(feedback) = rest.strip_prefix(" with instruction:").map(str::trim).filter(|f| !f.is_empty()) {
-                    line_spans.push(Span::styled(format!(": {}", feedback), Style::default().fg(theme.muted)));
+                    line_spans.push(Span::styled(format!(": {}", feedback), Style::default().fg(theme.gray)));
                 }
                 let wrapped = crate::markdown::wrap_spans_with_indent(line_spans, content_max_width, "", "      ");
                 lines.extend(wrapped);
@@ -922,55 +1466,17 @@ pub fn render_message_lines(
                 let header = content_lines.next().unwrap_or("Successfully edited");
                 let header_spans = vec![
                     Span::styled("    ✓ ", Style::default().fg(theme.success)),
-                    Span::styled(header.to_string(), Style::default().fg(theme.gray).add_modifier(Modifier::BOLD)),
+                    Span::styled(header.to_string(), Style::default().fg(theme.muted)),
                 ];
                 let wrapped_header = crate::markdown::wrap_spans_with_indent(header_spans, content_max_width, "", "      ");
                 lines.extend(wrapped_header);
-
-                for row in content_lines {
-                    if row.is_empty() {
-                        continue;
-                    }
-                    // The marker decides the colour, so what the edit dropped is painted as
-                    // prominently as what it added instead of blending into the context.
-                    let (marker, body) = match row.chars().next() {
-                        Some(marker @ ('-' | '+' | ' ')) => (marker, &row[1..]),
-                        _ => (' ', row),
-                    };
-                    let (marker_style, text_style, gutter_style) = match marker {
-                        '-' => (
-                            Style::default().fg(theme.diff_removed_fg).add_modifier(Modifier::BOLD),
-                            Style::default().fg(theme.diff_removed_fg),
-                            Style::default().fg(theme.diff_removed_fg),
-                        ),
-                        '+' => (
-                            Style::default().fg(theme.diff_added_fg).add_modifier(Modifier::BOLD),
-                            Style::default().fg(theme.diff_added_fg),
-                            Style::default().fg(theme.diff_added_fg),
-                        ),
-                        _ => (
-                            Style::default(),
-                            Style::default().fg(theme.gray),
-                            Style::default().fg(theme.dark_gray),
-                        ),
-                    };
-
-                    let mut spans = vec![Span::styled(format!("      {} ", marker), marker_style)];
-                    if let Some((num, code)) = body.split_once('|') {
-                        spans.push(Span::styled(num.to_string(), gutter_style));
-                        spans.push(Span::styled("│", gutter_style));
-                        spans.push(Span::styled(code.to_string(), text_style));
-                    } else {
-                        spans.push(Span::styled(body.to_string(), text_style));
-                    }
-                    lines.push(Line::from(spans));
-                }
+                push_edit_preview(&mut lines, content_lines, logs_expanded, content_max_width, theme);
             } else if content.starts_with("[COMMAND SENT TO BACKGROUND]") || content.starts_with("[BACKGROUND TASK LAUNCHED]") {
                 let pid_str = content.lines().find(|l| l.contains("Task ID (PID):")).and_then(|l| l.split(':').nth(1)).map(|p| p.trim()).unwrap_or("?");
                 let line_spans = vec![
                     Span::styled("    · ", Style::default().fg(theme.accent_cyan)),
                     Span::styled(format!("[bg:{}] ", pid_str), Style::default().fg(theme.accent_cyan)),
-                    Span::styled("running in background...", Style::default().fg(theme.gray)),
+                    Span::styled("running in background…", Style::default().fg(theme.muted)),
                 ];
                 let wrapped = crate::markdown::wrap_spans_with_indent(line_spans, content_max_width, "", "      ");
                 lines.extend(wrapped);
@@ -980,7 +1486,7 @@ pub fn render_message_lines(
                 let line_spans = vec![
                     Span::styled("    · ", Style::default().fg(theme.accent_purple)),
                     Span::styled(format!("[{}:{}] ", subagent_role_label(role), sub_id), Style::default().fg(theme.accent_purple)),
-                    Span::styled("running in background...", Style::default().fg(theme.gray)),
+                    Span::styled("running in background…", Style::default().fg(theme.muted)),
                 ];
                 let wrapped = crate::markdown::wrap_spans_with_indent(line_spans, content_max_width, "", "      ");
                 lines.extend(wrapped);
@@ -1007,12 +1513,12 @@ pub fn render_message_lines(
 
                 let badge_spans = vec![
                     Span::styled(format!("    {}", status_icon), Style::default().fg(status_color)),
-                    Span::styled(format!("[{}:{}] ", role, sub_id), Style::default().fg(theme.accent_purple)),
+                    Span::styled(format!("[{}:{}] ", role, sub_id), Style::default().fg(theme.muted)),
                     Span::styled(status_text, Style::default().fg(status_color)),
                 ];
                 lines.push(Line::from(badge_spans));
 
-                push_log_tail(&mut lines, &raw_lines, logs_expanded, content_max_width, "        │ ", theme.gray, theme.dark_gray, theme);
+                push_log_tail(&mut lines, &raw_lines, logs_expanded, content_max_width, "    │ ", theme.gray, theme.muted, theme);
             } else {
                 let raw_output_lines: Vec<&str> = content
                     .lines()
@@ -1036,31 +1542,55 @@ pub fn render_message_lines(
                     (false, None) => ("    ✓ ", theme.success),
                 };
 
-                if raw_output_lines.len() <= 1 {
+                let logs_mode = tool_logs_mode();
+                let quiet_summary = (!logs_expanded
+                    && !is_err
+                    && exit_code.is_none()
+                    && logs_mode != corex_core::LogDisplayMode::Full)
+                    .then(|| summarize_inspection_output(canon_tool.as_deref(), &raw_output_lines))
+                    .flatten();
+
+                if let Some(summary) = quiet_summary {
+                    if logs_mode != corex_core::LogDisplayMode::Off {
+                        lines.push(Line::from(vec![
+                            Span::styled(icon, Style::default().fg(icon_color)),
+                            Span::styled(summary, Style::default().fg(theme.muted)),
+                            Span::styled(" · ctrl+o", Style::default().fg(theme.dark_gray).add_modifier(Modifier::DIM)),
+                        ]));
+                    }
+                } else if raw_output_lines.len() <= 1 {
+                    let is_empty = raw_output_lines.is_empty();
                     let first_line_raw = crate::text::strip_ansi(raw_output_lines.first().copied().unwrap_or("Done"));
                     let first_line_raw = crate::text::expand_tabs(&first_line_raw);
                     let display_first_line = truncate_to_width(&first_line_raw, 140);
+                    let text_col = if is_err {
+                        theme.error
+                    } else if is_empty || edit_result_landed(content) {
+                        theme.muted
+                    } else {
+                        theme.gray
+                    };
 
                     let line_spans = vec![
                         Span::styled(icon, Style::default().fg(icon_color)),
-                        Span::styled(display_first_line, Style::default().fg(theme.gray)),
+                        Span::styled(display_first_line, Style::default().fg(text_col)),
                     ];
                     let wrapped = crate::markdown::wrap_spans_with_indent(line_spans, content_max_width, "", "      ");
                     lines.extend(wrapped);
                 } else {
                     let total = raw_output_lines.len();
-                    let header_label = match (is_err, exit_code) {
-                        (true, _) => format!("Command failed ({} lines)", total),
-                        (false, Some(code)) => format!("Exit code {} ({} lines)", code, total),
-                        (false, None) => format!("Output ({} lines)", total),
+                    let (header_label, label_col) = match (is_err, exit_code) {
+                        (true, _) => (format!("Command failed ({} lines)", total), theme.error),
+                        (false, Some(code)) => (format!("Exit code {} ({} lines)", code, total), theme.muted),
+                        (false, None) => (format!("Output ({} lines)", total), theme.muted),
                     };
 
                     lines.push(Line::from(vec![
                         Span::styled(icon, Style::default().fg(icon_color)),
-                        Span::styled(header_label, Style::default().fg(theme.gray).add_modifier(Modifier::BOLD)),
+                        Span::styled(header_label, Style::default().fg(label_col)),
                     ]));
 
-                    push_log_tail(&mut lines, &raw_output_lines, logs_expanded, content_max_width, "        │ ", theme.gray, theme.dark_gray, theme);
+                    push_log_tail(&mut lines, &raw_output_lines, logs_expanded, content_max_width, "    │ ", theme.gray, theme.muted, theme);
                 }
             }
 
@@ -1078,6 +1608,10 @@ pub fn render_message_lines(
         }
         "system" => {
             if let Some(text) = msg.text_content() {
+                let is_web_activity = text.starts_with("Opened ") || text.starts_with("Searched ");
+                if is_web_activity && !show_web_activity() {
+                    return lines;
+                }
                 lines.extend(format_system_message(text, theme, content_max_width, logs_expanded));
                 let next_is_badge = next_msg
                     .and_then(|m| if m.role.as_str() == "system" { m.text_content() } else { None })
@@ -1249,12 +1783,16 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
                 .clamp(1, MAX_COMPOSER_LINES)
         }
     };
-    let composer_height = if app.auth_dialog.is_open {
+    let composer_height = if app.sudo_dialog.is_open {
+        crate::sudo_dialog::dialog_height(&app.sudo_dialog, size.width, size.height)
+    } else if app.auth_dialog.is_open {
         crate::auth_dialog::dialog_height(size.height)
     } else if app.session_dialog.is_open {
         crate::session_dialog::dialog_height(size.height)
     } else if app.tasks_dialog.is_open {
         crate::tasks_dialog::dialog_height(size.height)
+    } else if app.agents_dialog.is_open {
+        crate::agents_dialog::dialog_height(size.height)
     } else if app.settings_dialog.is_open {
         app.settings_dialog.dialog_height(size.height)
     } else if app.model_dialog.is_open {
@@ -1263,6 +1801,8 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
         app.rewind_dialog.height(size.height)
     } else if app.user_dialog.is_open {
         crate::user_dialog::calculate_dialog_height(&app.user_dialog, size.width, size.height)
+    } else if let Some(ref pending) = app.pending_confirmation {
+        approval_dialog_height(pending, size.width, size.height)
     } else {
         composer_content_lines as u16 + 2
     };
@@ -1272,8 +1812,13 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
     let status_height = u16::from(!(app.model_dialog.is_open
         || app.session_dialog.is_open
         || app.tasks_dialog.is_open
+        || app.agents_dialog.is_open
         || app.settings_dialog.is_open
-        || app.auth_dialog.is_open));
+        || app.auth_dialog.is_open
+        || app.sudo_dialog.is_open
+        || app.user_dialog.is_open
+        || app.rewind_dialog.is_open
+        || app.pending_confirmation.is_some()));
     let chunks = if popup_height > 0 {
         Layout::default()
             .direction(Direction::Vertical)
@@ -1309,32 +1854,35 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
         frame.render_widget(Paragraph::new(pending_rows), pending_chunk);
     }
 
-    let content_max_width = (chat_chunk.width as usize).saturating_sub(2).max(20);
+    let content_max_width = (chat_chunk.width as usize).saturating_sub(2).max(1);
 
     // The banner scrolls away with the feed instead of staying pinned.
-    // Config is snapshotted once per frame and reused by the status footer below.
-    let cfg = app.llm_client.get_config();
-    let is_auth = !cfg.api_key.trim().is_empty();
-    let is_local = cfg.local_llm_enabled;
+    // Read only the header scalars under the config lock without cloning `Config`.
+    let (is_auth, is_local, header_model_owned) = app.llm_client.with_config(|cfg| {
+        (!cfg.api_key.trim().is_empty(), cfg.local_llm_enabled, cfg.model.clone())
+    });
     let update_notice = app.update_available.lock().ok().and_then(|l| l.clone());
-    let mut header_lines: Vec<Line<'static>> = render_gradient_logo_adaptive(
+    let mut header_lines: Vec<Line<'static>> = render_gradient_logo_themed(
         env!("CARGO_PKG_VERSION"),
-        &cfg.model,
+        &header_model_owned,
         is_auth,
         is_local,
         update_notice.as_deref(),
         chat_chunk.width as usize,
+        &app.theme,
     );
     let location = Line::from(vec![
         Span::raw(" ".repeat(crate::ascii::BANNER_TEXT_COLUMN)),
-        Span::styled(app.shorten_path(), Style::default().fg(crate::ascii::BANNER_MUTED)),
+        Span::styled(app.shorten_path(), Style::default().fg(app.theme.muted)),
     ]);
     let after_logo = header_lines.len().saturating_sub(1 + usize::from(update_notice.is_some()));
     header_lines.insert(after_logo, location);
 
+    let display_key = display_prefs_fingerprint(app.thinking_state.is_expanded);
     if app.cached_render_width != content_max_width
         || app.cached_session_id != app.session.id
         || app.cached_logs_expanded != app.logs_expanded
+        || app.cached_display_key != display_key
     {
         app.cached_message_lines.clear();
         app.cached_message_line_offsets.clear();
@@ -1347,6 +1895,7 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
         }
         app.cached_session_id = app.session.id.clone();
         app.cached_logs_expanded = app.logs_expanded;
+        app.cached_display_key = display_key;
     }
 
     let message_total = app.session.display_messages().len();
@@ -1372,10 +1921,30 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
         None => message_total,
     };
 
+    if app.is_streaming && app.pending_confirmation.is_none() {
+        let messages = app.session.display_messages();
+        let turn_start = messages
+            .iter()
+            .rposition(|m| m.role == "user" && !corex_core::is_tool_image_message(m))
+            .map_or(0, |idx| idx + 1);
+        let answers = tool_answers(&messages[turn_start..]);
+        if let Some(rel_idx) = messages[turn_start..].iter().position(|m| {
+            m.role == "assistant"
+                && m.tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| calls.iter().any(|c| !answers.contains_key(c.id.as_str())))
+        }) {
+            target_cache_count = target_cache_count.min(turn_start + rel_idx);
+        }
+    }
+
+    let show_thought =
+        app.thinking_state.is_expanded || thinking_display_mode() != corex_core::ThinkingDisplayMode::Off;
+
     let live_run = if !app.logs_expanded && (app.is_streaming || app.pending_confirmation.is_some()) {
         message_total
             .checked_sub(1)
-            .and_then(|last| browser_run::run_start(app.session.display_messages(), last))
+            .and_then(|last| browser_run::run_start(app.session.display_messages(), last, show_thought))
     } else {
         None
     };
@@ -1385,7 +1954,7 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
 
     let mut keep_messages = target_cache_count;
     if !app.logs_expanded && app.cached_message_count < target_cache_count {
-        if let Some(start) = browser_run::run_start(app.session.display_messages(), app.cached_message_count) {
+        if let Some(start) = browser_run::run_start(app.session.display_messages(), app.cached_message_count, show_thought) {
             keep_messages = keep_messages.min(start);
         }
     }
@@ -1422,14 +1991,24 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
             let msg = &messages[msg_idx];
             let first_block = next_block;
             next_block += super::copy::block_count(msg);
-            let next_msg = messages[..target_cache_count].get(msg_idx + 1);
+            let next_msg = if msg.role == "assistant" && msg.tool_calls.is_some() {
+                messages[msg_idx + 1..target_cache_count]
+                    .iter()
+                    .find(|m| m.role != "tool")
+            } else {
+                messages[..target_cache_count].get(msg_idx + 1)
+            };
             let answers = needs_answers(msg).then_some(shared_answers.as_ref()).flatten();
-            let run = if app.logs_expanded { None } else { browser_run::run_start(messages, msg_idx) };
+            let run = if app.logs_expanded {
+                None
+            } else {
+                browser_run::run_start(messages, msg_idx, show_thought)
+            };
             let msg_expanded = app.logs_expanded || app.expanded_messages.contains(&msg_idx);
             let rendered = match run {
                 Some(start) if start < msg_idx => Vec::new(),
                 Some(start) => {
-                    let end = browser_run::run_end(messages, start, target_cache_count);
+                    let end = browser_run::run_end(messages, start, target_cache_count, show_thought);
                     let mut lines = render_message_lines(
                         msg_idx,
                         &browser_run::without_calls(msg),
@@ -1547,24 +2126,23 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
         }
     }
 
-    // Render Tool Confirmation Dialog inline directly in the chat stream!
+    // Render the clean railed preview of the pending tool call in the conversation stream,
+    // while its interactive decision panel docks cleanly in the composer slot below.
     if let Some(ref pending) = app.pending_confirmation {
         let diff_str = pending.diff_preview.as_deref().unwrap_or("");
-        let tool_name = pending.calls.first().map(|c| c.function.name.as_str()).unwrap_or("tool");
-        let conf_lines = build_tool_confirmation_lines(
+        let (tool_name, raw_args) = pending
+            .calls
+            .first()
+            .map(|c| (c.function.name.as_str(), c.function.arguments.as_str()))
+            .unwrap_or(("tool", ""));
+        tail_lines.extend(build_tool_approval_preview_lines(
             tool_name,
+            raw_args,
             diff_str,
-            pending.selected_option,
-            pending.calls.len(),
-            pending.current_idx,
-            pending.total_count,
             content_max_width,
             &app.theme,
             pending.diff_expanded,
-            pending.input_mode,
-            &pending.feedback_text,
-        );
-        tail_lines.extend(conf_lines);
+        ));
     }
 
     if app.is_streaming {
@@ -1573,10 +2151,8 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
         if !app.thinking_state.content.trim().is_empty() {
             if app.thinking_state.is_expanded {
                 tail_lines.push(Line::from(vec![
-                    Span::styled("  ▾ ", Style::default().fg(app.theme.accent_purple)),
-                    Span::styled("Thought", Style::default().fg(app.theme.accent_purple).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!(" · {:.1}s ", elapsed), Style::default().fg(app.theme.gray)),
-                    Span::styled("(Ctrl+T to collapse)", Style::default().fg(app.theme.dark_gray)),
+                    Span::styled("  ▾ ", Style::default().fg(app.theme.gray)),
+                    Span::styled("thinking", Style::default().fg(app.theme.gray)),
                 ]));
                 if app.thinking_state.cached_len != app.thinking_state.content.len()
                     || app.thinking_state.cached_width != content_max_width
@@ -1598,10 +2174,10 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
                             let clean = cot_line.replace('\t', "    ");
                             let spans = vec![Span::styled(
                                 clean,
-                                Style::default().fg(app.theme.gray).add_modifier(Modifier::ITALIC),
+                                Style::default().fg(app.theme.gray),
                             )];
                             app.thinking_state.cached_lines.extend(
-                                crate::markdown::wrap_spans(spans, content_max_width, "    │ "),
+                                crate::markdown::wrap_spans(spans, content_max_width, "    "),
                             );
                         }
                         app.thinking_state.committed_len += rel_nl + 1;
@@ -1613,10 +2189,10 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
                             let clean = cot_line.replace('\t', "    ");
                             let spans = vec![Span::styled(
                                 clean,
-                                Style::default().fg(app.theme.gray).add_modifier(Modifier::ITALIC),
+                                Style::default().fg(app.theme.gray),
                             )];
                             app.thinking_state.tail_lines.extend(
-                                crate::markdown::wrap_spans(spans, content_max_width, "    │ "),
+                                crate::markdown::wrap_spans(spans, content_max_width, "    "),
                             );
                         }
                     }
@@ -1626,12 +2202,12 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
                 tail_lines.extend(app.thinking_state.cached_lines.iter().cloned());
                 tail_lines.extend(app.thinking_state.tail_lines.iter().cloned());
                 tail_lines.push(Line::from(""));
-            } else {
+            } else if thinking_display_mode() != corex_core::ThinkingDisplayMode::Off {
+                // Keep a 1-line collapsed indicator during streaming so settling into `· thought`
+                // doesn't jump the conversation feed by 2 rows.
                 tail_lines.push(Line::from(vec![
-                    Span::styled("  · ", Style::default().fg(app.theme.accent_purple)),
-                    Span::styled("Thought", Style::default().fg(app.theme.accent_purple)),
-                    Span::styled(format!(" · {:.1}s ", elapsed), Style::default().fg(app.theme.gray)),
-                    Span::styled("(Ctrl+T to expand)", Style::default().fg(app.theme.dark_gray)),
+                    Span::styled("  · ", Style::default().fg(app.theme.gray)),
+                    Span::styled("thinking", Style::default().fg(app.theme.gray)),
                 ]));
                 tail_lines.push(Line::from(""));
             }
@@ -1684,13 +2260,24 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
         }
 
         if !app.streaming_tool_calls.is_empty() {
-            let preview_lines = build_streaming_tool_preview_lines(
-                &app.streaming_tool_calls,
-                elapsed,
-                content_max_width,
-                &app.theme,
-            );
-            tail_lines.extend(preview_lines);
+            let visible_streaming: Vec<_> = if app.logs_expanded {
+                app.streaming_tool_calls.clone()
+            } else {
+                app.streaming_tool_calls
+                    .iter()
+                    .filter(|c| c.function.name != "browser")
+                    .cloned()
+                    .collect()
+            };
+            if !visible_streaming.is_empty() {
+                let preview_lines = build_streaming_tool_preview_lines(
+                    &visible_streaming,
+                    elapsed,
+                    content_max_width,
+                    &app.theme,
+                );
+                tail_lines.extend(preview_lines);
+            }
         }
     } else if !app.streaming_md_cache.is_empty() || !app.streaming_md_committed_lines.is_empty() {
         app.streaming_md_cache = Vec::new();
@@ -1776,35 +2363,30 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
     // 2.5. Fixed Activity / Status Bar (Directly above the Composer!)
     if show_activity {
         let elapsed = app.last_turn_start.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
-        let spinner_char = crate::spinner::frame(elapsed);
-        // The colour tells the phase: a tool is running (or being written), the answer is
-        // streaming, or the model is still reasoning / waiting for its first token.
-        let spinner_color = if app.in_flight_tool_calls > 0 || !app.streaming_tool_calls.is_empty() {
-            app.theme.accent_cyan
-        } else if !app.streaming_text.is_empty() {
-            app.theme.accent_blue
-        } else {
-            app.theme.accent_purple
-        };
 
         if app.status_transition.is_empty() {
             if app.thinking_state.is_streaming {
-                app.set_status("Thinking...");
+                app.set_status("thinking");
             } else if !app.streaming_text.is_empty() {
-                app.set_status("Generating response...");
+                app.set_status("responding");
             } else {
-                app.set_status("Generating...");
+                app.set_status("generating");
             }
         }
 
-        let text_spans = app.status_transition.render_spans(&app.theme);
+        let text_spans = app.status_transition.render_shimmer_spans(&app.theme, elapsed);
 
-        let mut left_spans = vec![
-            Span::raw(" "),
-            Span::styled(spinner_char, Style::default().fg(spinner_color)),
-            Span::raw("  "),
-        ];
+        let mut left_spans = vec![Span::raw(" ")];
         left_spans.extend(text_spans);
+
+        if app.is_streaming {
+            if let Some(start) = app.last_turn_start {
+                left_spans.push(Span::styled(
+                    format!("  {:.1}s", start.elapsed().as_secs_f32()),
+                    Style::default().fg(app.theme.dark_gray),
+                ));
+            }
+        }
 
         let queue_count = app.message_queue.len();
         if queue_count > 0 {
@@ -1863,6 +2445,11 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
 
     // `cursor_row` is the wrapped row the caret sits on; it drives the vertical scroll so the
     // caret stays visible once the message occupies more rows than the composer can show.
+    let active_copy_notice = app
+        .copy_notice
+        .filter(|(at, notice)| at.elapsed() < Duration::from_millis(if notice.len() > 30 { 6000 } else { 2500 }))
+        .map(|(_, notice)| notice);
+
     let (composer_lines, cursor_row) = if app.pending_confirmation.is_some() {
         (
             vec![Line::from(vec![
@@ -1873,11 +2460,7 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
         )
     } else if app.input_buffer.is_empty() && !show_esc_hint {
         let is_mobile = is_mobile_portrait(size.width, size.height);
-        let copy_notice = app
-            .copy_notice
-            .filter(|(at, notice)| at.elapsed() < Duration::from_millis(if notice.len() > 30 { 6000 } else { 1500 }))
-            .map(|(_, notice)| notice);
-        let placeholder = if let Some(notice) = copy_notice {
+        let placeholder = if let Some(notice) = active_copy_notice {
             notice
         } else if is_mobile {
             "Type message or /help"
@@ -1932,18 +2515,28 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
     let mut composer_block = Block::default()
         .borders(Borders::TOP | Borders::BOTTOM)
         .border_style(Style::default().fg(app.theme.border_dim));
+    if !app.input_buffer.is_empty() {
+        if let Some(notice) = active_copy_notice {
+            composer_block = composer_block.title_top(Line::from(Span::styled(
+                format!(" {notice} "),
+                Style::default().fg(app.theme.success),
+            )));
+        }
+    }
     if !app.auto_scroll && lines_below > 0 {
         let noun = if lines_below == 1 { "line" } else { "lines" };
         composer_block = composer_block.title_top(
             Line::from(vec![
-                Span::styled(format!(" ↓ {} {} below ", lines_below, noun), Style::default().fg(app.theme.accent_blue)),
-                Span::styled("(End) ", Style::default().fg(app.theme.dark_gray)),
+                Span::styled(format!(" ↓ {} {} below ", lines_below, noun), Style::default().fg(app.theme.muted)),
+                Span::styled("(End) ", Style::default().fg(app.theme.border_dim)),
             ])
             .right_aligned(),
         );
     }
 
-    if app.auth_dialog.is_open {
+    if app.sudo_dialog.is_open {
+        render_sudo_dialog(frame, composer_chunk, &app.sudo_dialog, &app.theme);
+    } else if app.auth_dialog.is_open {
         render_auth_dialog(frame, composer_chunk, &app.auth_dialog, &app.theme);
     } else if app.session_dialog.is_open {
         render_session_dialog(frame, composer_chunk, &mut app.session_dialog, &app.theme);
@@ -1951,14 +2544,22 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
         let mgr = corex_tools::background::get_task_manager();
         let guard = mgr.lock().unwrap_or_else(|e| e.into_inner());
         crate::tasks_dialog::render_tasks_dialog(frame, composer_chunk, &mut app.tasks_dialog, &guard, &app.theme);
+    } else if app.agents_dialog.is_open {
+        let mgr = corex_core::subagent::get_subagent_manager();
+        let guard = mgr.lock().unwrap_or_else(|e| e.into_inner());
+        crate::agents_dialog::render_agents_dialog(frame, composer_chunk, &mut app.agents_dialog, &guard, &app.theme);
     } else if app.settings_dialog.is_open {
-        crate::settings_dialog::render_settings_dialog(frame, composer_chunk, &app.settings_dialog, &cfg, &app.theme);
+        app.llm_client.with_config(|cfg| {
+            crate::settings_dialog::render_settings_dialog(frame, composer_chunk, &app.settings_dialog, cfg, &app.theme);
+        });
     } else if app.model_dialog.is_open {
         render_model_dialog(frame, composer_chunk, &app.model_dialog, &app.theme);
     } else if app.rewind_dialog.is_open {
         crate::rewind_dialog::render_rewind_dialog(frame, composer_chunk, &app.rewind_dialog, &app.theme);
     } else if app.user_dialog.is_open {
         render_user_dialog(frame, composer_chunk, &app.user_dialog, &app.theme);
+    } else if let Some(ref pending) = app.pending_confirmation {
+        render_approval_dialog(frame, composer_chunk, pending, &app.theme);
     } else {
         frame.render_widget(
             Paragraph::new(composer_lines)
@@ -1995,12 +2596,58 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
     }
 
 
+    if status_height == 0 {
+        return;
+    }
+
+    // Snapshot only the scalar footer fields under the config lock (zero full `Config` clone).
+    let (
+        footer,
+        cfg_model,
+        cfg_temperature,
+        cfg_temperature_enabled,
+        cfg_temperature_active,
+        cfg_reasoning_effort,
+        cfg_pro_effort,
+        cfg_local_llm_model,
+        cfg_local_llm_enabled,
+        cfg_has_custom_window,
+        cfg_auto_compact,
+    ) = app.llm_client.with_config(|cfg| {
+        let footer = footer_model_cached(&mut app.footer_model, cfg);
+        (
+            footer,
+            cfg.model.clone(),
+            cfg.temperature,
+            cfg.temperature_enabled,
+            cfg.temperature_active(),
+            cfg.reasoning_effort.clone(),
+            cfg.pro_settings.reasoning_effort.clone(),
+            cfg.local_llm_model.clone(),
+            cfg.local_llm_enabled,
+            cfg.context_window_tokens.is_some() || cfg.context_limit_tokens.is_some(),
+            cfg.auto_compact,
+        )
+    });
+
     // Right spans: Model info, temperature, reasoning
     let mut right_spans = Vec::new();
-    let footer = footer_model(app, &cfg);
     let is_deepseek = footer.is_deepseek;
-    let is_flash = is_deepseek && (cfg.model == "deepseek-flash" || cfg.model == "deepseek-v4.1-flash" || cfg.model == "deepseek-v4.1-flash-1017" || cfg.model == "deepseek-v4-flash" || cfg.model == "deepseek-chat" || cfg.model == "DeepSeek-V4.1-Flash" || cfg.model == "DeepSeek-V4.1-Flash-1017" || cfg.model == "DeepSeek-V4-Flash");
-    let is_pro = is_deepseek && (cfg.model == "deepseek-pro" || cfg.model == "deepseek-v4-pro" || cfg.model == "deepseek-reasoner" || cfg.model == "DeepSeek-V4-Pro");
+    let is_flash = is_deepseek
+        && matches!(
+            cfg_model.as_str(),
+            "deepseek-flash"
+                | "deepseek-v4.1-flash"
+                | "deepseek-v4.1-flash-1017"
+                | "deepseek-v4.1-flash-1214"
+                | "deepseek-v4-flash"
+                | "deepseek-chat"
+                | "DeepSeek-V4.1-Flash"
+                | "DeepSeek-V4.1-Flash-1017"
+                | "DeepSeek-V4.1-Flash-1214"
+                | "DeepSeek-V4-Flash"
+        );
+    let is_pro = is_deepseek && (cfg_model == "deepseek-pro" || cfg_model == "deepseek-v4-pro" || cfg_model == "deepseek-reasoner" || cfg_model == "DeepSeek-V4-Pro");
 
     let display_name = footer.display_name;
     // DeepSeek models always show their short name ("DeepSeek Flash", as in the header). A phone
@@ -2012,7 +2659,7 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
     } else if is_pro {
         Some("DeepSeek Pro".to_string())
     } else if is_mobile {
-        Some(shorten_model_for_mobile(&cfg.model))
+        Some(shorten_model_for_mobile(&cfg_model))
     } else {
         display_name
     };
@@ -2020,65 +2667,74 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
     let model_style = Style::default().fg(app.theme.muted);
     let sep_style = Style::default().fg(app.theme.border_dim);
     let effort_style = Style::default().fg(app.theme.gray);
-    let temp_color = if cfg.temperature > 1.2 {
+    let temp_color = if cfg_temperature > 1.2 {
         app.theme.warning
     } else {
         app.theme.accent_cyan
     };
 
+    if is_deepseek && !cfg_model.starts_with("local") {
+        let is_peak = corex_core::pricing::is_deepseek_peak(chrono::Utc::now());
+        right_spans.push(deepseek_pricing_dot(&app.theme, is_peak));
+    }
+
     if is_flash {
-        let effort = cfg.reasoning_effort.as_str();
+        let effort = cfg_reasoning_effort.as_str();
 
         right_spans.push(Span::styled(display_name.unwrap_or_else(|| "DeepSeek-V4.1-Flash".to_string()), model_style));
-        if !is_mobile && cfg.temperature_enabled && crate::model_dialog::flash_thinking_off(effort) {
+        if !is_mobile && cfg_temperature_enabled && crate::model_dialog::flash_thinking_off(effort) {
             right_spans.push(Span::styled(" · ", sep_style));
-            right_spans.push(Span::styled(format!("{:.1}", cfg.temperature), Style::default().fg(temp_color)));
+            right_spans.push(Span::styled(format!("{:.1}", cfg_temperature), Style::default().fg(temp_color)));
         }
         right_spans.push(Span::styled(" · ", sep_style));
         right_spans.push(Span::styled(format!("{} ", effort), effort_style));
     } else if is_pro {
-        let effort = &cfg.pro_settings.reasoning_effort;
+        let effort = &cfg_pro_effort;
         // No temperature here: the reasoning engine ignores it, so showing one would mislead.
         right_spans.push(Span::styled(display_name.unwrap_or_else(|| "DeepSeek-V4-Pro".to_string()), model_style));
         right_spans.push(Span::styled(" · ", sep_style));
         right_spans.push(Span::styled(format!("{} ", effort), effort_style));
-    } else if cfg.model.starts_with("local") {
-        right_spans.push(Span::styled(format!("Local: {}", cfg.local_llm_model), model_style));
+    } else if cfg_model.starts_with("local") {
+        right_spans.push(Span::styled(format!("Local: {}", cfg_local_llm_model), model_style));
         right_spans.push(Span::styled(" · ", sep_style));
         right_spans.push(Span::styled("offline ", Style::default().fg(app.theme.success)));
     } else {
-        let display_name = display_name.unwrap_or_else(|| cfg.model.clone());
+        let display_name = display_name.unwrap_or_else(|| cfg_model.clone());
 
         right_spans.push(Span::styled(display_name, model_style));
-        if !is_mobile && cfg.temperature_active() {
+        if !is_mobile && cfg_temperature_active {
             right_spans.push(Span::styled(" · ", sep_style));
-            right_spans.push(Span::styled(format!("{:.1}", cfg.temperature), Style::default().fg(temp_color)));
+            right_spans.push(Span::styled(format!("{:.1}", cfg_temperature), Style::default().fg(temp_color)));
         }
-        if !cfg.reasoning_effort.is_empty() {
+        if !cfg_reasoning_effort.is_empty() {
             right_spans.push(Span::styled(" · ", sep_style));
-            right_spans.push(Span::styled(format!("{} ", cfg.reasoning_effort), effort_style));
+            right_spans.push(Span::styled(format!("{} ", cfg_reasoning_effort), effort_style));
         } else {
             right_spans.push(Span::raw(" "));
         }
     }
 
-    if cfg.local_llm_enabled && !cfg.model.starts_with("local") {
+    if cfg_local_llm_enabled && !cfg_model.starts_with("local") {
         right_spans.push(Span::styled("+Local ", Style::default().fg(app.theme.accent_cyan)));
     }
 
     // The window is a per-provider default unless `context_window_tokens` is set.
     if !is_mobile_portrait(size.width, size.height) && !app.session.messages.is_empty() {
-        let used = app.session.context_tokens();
-        let window = if cfg.model.starts_with("local") { 24_000 } else { footer.window };
+        let used = cached_context_tokens(app);
+        let window = if cfg_model.starts_with("local") && !cfg_has_custom_window {
+            24_000
+        } else {
+            footer.window
+        };
         let percent = (used * 100 / window.max(1)).min(100);
-        let past_compact = cfg.auto_compact && used >= footer.compact_threshold;
+        let past_compact = cfg_auto_compact && used >= footer.compact_threshold;
         let color = if past_compact { app.theme.accent_yellow } else { app.theme.dark_gray };
         right_spans.insert(0, Span::styled(format!("ctx {percent}% · "), Style::default().fg(color)));
     }
 
     // Center spans: Local LLM status indicator and Active Background Tasks badge
     let mut center_spans = Vec::new();
-    if cfg.local_llm_enabled || cfg.model.starts_with("local") {
+    if cfg_local_llm_enabled || cfg_model.starts_with("local") {
         let is_local_online = app.local_llm_online.load(Ordering::Relaxed);
         let dot_color = if is_local_online { app.theme.success } else { app.theme.error };
         center_spans.push(Span::styled("● ", Style::default().fg(dot_color)));
@@ -2093,7 +2749,7 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
     } else {
         corex_tools::background::get_task_manager()
             .lock()
-            .map(|m| m.active_count())
+            .map(|m| m.active_background_count())
             .unwrap_or(0)
     };
 
@@ -2219,10 +2875,6 @@ fn render_chat_ui(frame: &mut Frame, app: &mut App, size: Rect) {
         frame.render_widget(Paragraph::new(Line::from(center_spans)).alignment(Alignment::Center), footer_cols[1]);
         frame.render_widget(Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right), footer_cols[2]);
     }
-
-    if app.sudo_dialog.is_open {
-        render_sudo_dialog(frame, size, &app.sudo_dialog, &app.theme);
-    }
 }
 
 
@@ -2260,9 +2912,31 @@ fn pending_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn footer_model(app: &mut App, cfg: &corex_core::config::Config) -> super::state::FooterModel {
+fn cached_context_tokens(app: &mut App) -> usize {
+    let msg_count = app.session.messages.len();
+    let prompt_tokens = app.session.total_usage.prompt_tokens;
+    let last_len = app
+        .session
+        .messages
+        .last()
+        .and_then(|m| m.text_content())
+        .map_or(0, str::len);
+    if let Some((ref id, count, pt, tail_len, cached)) = app.cached_context_tokens {
+        if id == &app.session.id && count == msg_count && pt == prompt_tokens && tail_len == last_len {
+            return cached;
+        }
+    }
+    let used = app.session.context_tokens();
+    app.cached_context_tokens = Some((app.session.id.clone(), msg_count, prompt_tokens, last_len, used));
+    used
+}
+
+fn footer_model_cached(
+    slot: &mut Option<super::state::FooterModel>,
+    cfg: &corex_core::config::Config,
+) -> super::state::FooterModel {
     let limits = (cfg.context_window_tokens, cfg.compact_threshold_tokens);
-    let fresh = app.footer_model.as_ref().filter(|cached| {
+    let fresh = slot.as_ref().filter(|cached| {
         cached.computed_at.elapsed() < Duration::from_secs(1)
             && cached.model == cfg.model
             && cached.active_provider == cfg.active_provider
@@ -2291,8 +2965,13 @@ fn footer_model(app: &mut App, cfg: &corex_core::config::Config) -> super::state
         window: cfg.context_window(),
         compact_threshold: cfg.effective_compact_threshold(),
     };
-    app.footer_model = Some(model.clone());
+    *slot = Some(model.clone());
     model
+}
+
+fn deepseek_pricing_dot(theme: &Theme, is_peak: bool) -> Span<'static> {
+    let color = if is_peak { theme.accent_red } else { theme.success };
+    Span::styled("● ", Style::default().fg(color))
 }
 
 fn mode_badges(app: &App) -> Vec<Span<'static>> {
@@ -2361,6 +3040,9 @@ pub fn paint_selection(
             .get(line_idx)
             .map(|line| line.width() as u16)
             .unwrap_or(chat.width);
+        if text_width == 0 {
+            continue;
+        }
         let from = if line_idx == start_line { start_col } else { 0 };
         let to = if line_idx == end_line {
             end_col
@@ -2397,6 +3079,50 @@ mod log_tests {
     }
 
     #[test]
+    fn file_results_fold_into_a_few_words() {
+        let s = |tool: &str, content: &str| inline_result_summary(tool, content);
+        assert_eq!(s("write_file", "Successfully created /a/b (c)/x.html (114 lines, 5.5 KB)."), Some("new · 114 lines · 5.5 KB".into()));
+        assert_eq!(
+            s("write_file", "Successfully updated x.rs (10 lines, 1 KB, previous size: 2 KB)."),
+            Some("updated · 10 lines · 1 KB".into())
+        );
+        assert_eq!(s("read_file", "   1 | a\n   2 | b\n   3 | c\n"), Some("3 lines".into()));
+        assert_eq!(
+            s("read_file", "  10 | a\n  11 | b\n\n... [Showing lines 10-11 of 90. Specify start_line=12 to continue reading]\n"),
+            Some("lines 10–11 of 90".into())
+        );
+        assert_eq!(s("read_file", "(Empty file)"), Some("empty file".into()));
+        assert_eq!(s("list_directory", "Directory listing for /x:\n[DIR]  src\n   1 KB  a.rs"), Some("2 entries".into()));
+        assert_eq!(s("glob", "Found 3 matching file(s), newest first:\na\nb\nc"), Some("3 files".into()));
+        assert_eq!(s("glob", "No matching files found."), Some("no matches".into()));
+        assert_eq!(s("write_todos", "Checklist updated (4 steps)."), Some("updated".into()));
+        assert_eq!(s("write_todos", "Error: Todo 1 has no description."), None);
+        assert_eq!(s("run_shell_command", "ok"), None);
+        assert_eq!(s("edit", "Successfully edited /a/x.conf (lines 20-26):\n  19 | a\n+ 20 | b"), Some("lines 20–26".into()));
+        assert_eq!(s("edit", "Successfully edited x.rs (line 4):\n+   4 | b"), Some("line 4".into()));
+        assert_eq!(s("edit", "Successfully edited x.rs."), Some("edited".into()));
+    }
+
+    #[test]
+    fn edit_preview_obeys_the_edit_diff_setting() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let theme = Theme::default();
+        let rows = ["  19 | a", "+ 20 | b", "+ 21 | c"];
+        let draw = |expanded: bool| {
+            let mut lines = Vec::new();
+            push_edit_preview(&mut lines, rows.iter().copied(), expanded, 80, &theme);
+            lines.len()
+        };
+        let (was_on, was_lines) = (EDIT_DIFF_ENABLED.load(Relaxed), EDIT_DIFF_LINES.load(Relaxed));
+        set_edit_diff(false, 0);
+        assert_eq!(draw(false), 0, "minimal hides the diff");
+        assert_eq!(draw(true), 3, "Ctrl+O still shows it");
+        set_edit_diff(true, 2);
+        assert_eq!(draw(false), 3, "two rows + the fold marker");
+        set_edit_diff(was_on, was_lines);
+    }
+
+    #[test]
     fn a_diff_keeps_its_head_and_is_coloured() {
         let mut rows = vec!["--- a/x.rs", "+++ b/x.rs", "@@ -1,3 +1,3 @@", "-old", "+new"];
         rows.extend(std::iter::repeat_n(" ctx", 20));
@@ -2420,5 +3146,19 @@ mod log_tests {
         assert_eq!(text(&lines[0]), "│ … (+15 lines above) · ctrl+o");
         assert!(text(lines.last().unwrap()).ends_with("-line 19"));
         assert_eq!(lines[1].spans[1].style.fg, Some(Theme::default().gray));
+    }
+
+    #[test]
+    fn huge_single_line_json_collapses_by_visual_rows() {
+        let blob = format!("{{\"error\":\"{}\"}}", "x".repeat(1200));
+        let rows = ["Output of MCP server 'rea' follows.", blob.as_str()];
+        let collapsed = draw(&rows, false);
+        assert_eq!(collapsed.len(), COLLAPSED_LOG_ROWS + 1);
+        assert!(text(&collapsed[0]).contains("Output of MCP server 'rea'"));
+        assert!(text(&collapsed[1]).contains("{\"error\":"));
+        assert!(text(collapsed.last().unwrap()).contains("lines below) · ctrl+o"));
+
+        let expanded = draw(&rows, true);
+        assert!(expanded.len() > COLLAPSED_LOG_ROWS + 5);
     }
 }

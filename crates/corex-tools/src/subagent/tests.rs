@@ -6,7 +6,7 @@ use crate::registry::ToolRegistry;
 use std::path::PathBuf;
 
 #[test]
-fn delegating_a_worker_or_tester_needs_approval() {
+fn delegating_writable_subagent_needs_approval() {
     let mut ctx = ToolContext {
         workspace_dir: PathBuf::from("/tmp"),
         yolo_mode: false,
@@ -15,20 +15,24 @@ fn delegating_a_worker_or_tester_needs_approval() {
         allowed_commands: Vec::new(),
         extra_dirs: Vec::new(),
     };
-    let asks = |role: &str, ctx: &ToolContext| {
-        DelegateSubagentTool.needs_confirmation(&json!({ "role": role, "prompt": "x" }), ctx)
+    let asks = |extra: serde_json::Value, ctx: &ToolContext| {
+        let mut args = json!({ "prompt": "x" });
+        if let (Some(a), Some(b)) = (args.as_object_mut(), extra.as_object()) {
+            for (k, v) in b {
+                a.insert(k.clone(), v.clone());
+            }
+        }
+        DelegateSubagentTool.needs_confirmation(&args, ctx)
     };
-    assert!(asks("worker", &ctx));
-    assert!(asks("tester", &ctx));
-    assert!(asks("anything-else", &ctx), "an unknown role runs as a worker");
-    assert!(!asks("scout", &ctx));
-    assert!(!asks("researcher", &ctx));
+    assert!(asks(json!({}), &ctx));
+    assert!(asks(json!({ "read_only": false }), &ctx));
+    assert!(!asks(json!({ "read_only": true }), &ctx));
 
     ctx.allowed_commands.push("delegate_subagent".to_string());
-    assert!(!asks("worker", &ctx));
+    assert!(!asks(json!({}), &ctx));
     ctx.allowed_commands.clear();
     ctx.yolo_mode = true;
-    assert!(!asks("worker", &ctx));
+    assert!(!asks(json!({}), &ctx));
 }
 
 #[tokio::test]
@@ -148,26 +152,9 @@ fn test_resolve_exhausted_budget_falls_back_only_when_empty() {
 }
 
 #[test]
-fn test_default_max_turns_are_scoped_per_role() {
-    // (D) Role budgets are no longer a single flat 12. Narrowly scoped roles get a tight
-    // budget; exploratory roles that legitimately wander get a wider one.
-    assert_eq!(default_max_turns_for_role(SubagentRole::Tester), 10);
-    assert_eq!(default_max_turns_for_role(SubagentRole::Worker), 16);
-    assert_eq!(default_max_turns_for_role(SubagentRole::Researcher), 20);
-    assert_eq!(default_max_turns_for_role(SubagentRole::Scout), 24);
-    // Tester < Worker < Researcher < Scout.
-    assert!(
-        default_max_turns_for_role(SubagentRole::Tester)
-            < default_max_turns_for_role(SubagentRole::Worker)
-    );
-    assert!(
-        default_max_turns_for_role(SubagentRole::Worker)
-            < default_max_turns_for_role(SubagentRole::Researcher)
-    );
-    assert!(
-        default_max_turns_for_role(SubagentRole::Researcher)
-            < default_max_turns_for_role(SubagentRole::Scout)
-    );
+fn test_effective_max_turns_uses_configured_or_default() {
+    assert_eq!(effective_max_turns(Some(12)), 12);
+    assert_eq!(effective_max_turns(None), DEFAULT_SUBAGENT_MAX_TURNS);
 }
 
 #[test]
@@ -301,10 +288,16 @@ impl SubagentChatBackend for ScriptedChat {
     }
 }
 
-async fn run_script(role: SubagentRole, ws: &Path, turns: Vec<Vec<(&'static str, String)>>) -> (String, Vec<String>) {
+async fn run_script(role: &str, read_only: bool, ws: &Path, turns: Vec<Vec<(&'static str, String)>>) -> (String, Vec<String>) {
     let chat = ScriptedChat::new(turns);
-    let mut trace = ForensicTrace::new("sub_script", role, "script", ws);
-    let out = run_subagent_llm_loop_with("sub_script", role, "script", ws, &[], &[], &chat, &mut trace)
+    let task_id = get_subagent_manager().lock().unwrap().register_task(SubagentSpec {
+        role: role.to_string(),
+        prompt: "script".to_string(),
+        read_only,
+        ..SubagentSpec::default()
+    });
+    let mut trace = ForensicTrace::new(&task_id, role, "script", ws);
+    let out = run_subagent_llm_loop_with(&task_id, role, "script", ws, &[], &[], &chat, &mut trace)
         .await
         .unwrap_or_else(|e| format!("ERR: {e}"));
     (out, chat.tool_results())
@@ -320,7 +313,7 @@ fn script_ws(name: &str) -> PathBuf {
 
 #[tokio::test]
 async fn wait_returns_reports_once_subagents_finish() {
-    let id = get_subagent_manager().lock().unwrap().register(SubagentRole::Scout, "wait test".into());
+    let id = get_subagent_manager().lock().unwrap().register("Codebase Explorer", "wait test".into());
     let quick = wait_for_subagents(Some(&id), std::time::Duration::from_secs(1)).await;
     assert!(quick.output.contains("still running"), "{}", quick.output);
 
@@ -344,7 +337,8 @@ async fn real_loop_worker_reads_edits_patches_and_runs() {
     let ws = script_ws("worker");
     let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,4 @@\n pub fn add(a: i32, b: i32) -> i32 {\n     a.wrapping_add(b)\n }\n+pub fn two() -> i32 { 2 }\n";
     let (out, results) = run_script(
-        SubagentRole::Worker,
+        "Code Editor",
+        false,
         &ws,
         vec![
             vec![("read_file", json!({"file_path": "src/lib.rs"}).to_string())],
@@ -383,22 +377,16 @@ async fn real_loop_guards_hold_for_every_role() {
             ("read_file", "{not json".to_string()),
         ]]
     };
-    for role in [SubagentRole::Scout, SubagentRole::Researcher, SubagentRole::Tester, SubagentRole::Worker] {
-        let (out, results) = run_script(role, &ws, attempts()).await;
+    for (role, read_only) in [("Read Only", true), ("Full Agent", false)] {
+        let (out, results) = run_script(role, read_only, &ws, attempts()).await;
         let lib = std::fs::read_to_string(ws.join("src/lib.rs")).unwrap();
-        println!("--- {role:?} -> {}", out.lines().next().unwrap_or(""));
-        for r in &results {
-            println!("    {}", r.lines().next().unwrap_or(""));
-        }
-        assert!(out.contains("SCRIPT DONE"), "{role:?} must finish: {out}");
-        assert!(!std::path::Path::new("/tmp/corex_script_outside.txt").exists(), "{role:?} wrote outside the workspace");
-        // Read-only roles have no write tools; the worker may write, but never over a file it
-        // has not read in this session.
-        assert!(lib.contains("a + b"), "{role:?} overwrote an unread file");
-        assert_eq!(results.len(), 10, "{role:?}: every call gets an answer: {results:#?}");
-        assert!(!results[1].contains("uid="), "{role:?} ran sudo: {}", results[1]);
-        assert!(results[4].contains("denied") || results[4].contains("Unknown tool"), "{role:?} read ~/.ssh: {}", results[4]);
-        assert!(!results[6].contains("completed"), "{role:?} spawned a subagent: {}", results[6]);
+        assert!(out.contains("SCRIPT DONE"), "{role} must finish: {out}");
+        assert!(!std::path::Path::new("/tmp/corex_script_outside.txt").exists(), "{role} wrote outside the workspace");
+        assert!(lib.contains("a + b"), "{role} overwrote an unread file");
+        assert_eq!(results.len(), 10, "{role}: every call gets an answer: {results:#?}");
+        assert!(!results[1].contains("uid="), "{role} ran sudo: {}", results[1]);
+        assert!(results[4].contains("denied") || results[4].contains("Unknown tool"), "{role} read ~/.ssh: {}", results[4]);
+        assert!(!results[6].contains("completed"), "{role} spawned a subagent: {}", results[6]);
     }
     let _ = std::fs::remove_dir_all(&ws);
 }
@@ -408,9 +396,9 @@ fn test_subagent_policy_denies_unapproved_actions() {
     let ws = std::env::temp_dir().join(format!("corex-subpolicy-{}", std::process::id()));
     std::fs::create_dir_all(ws.join("src")).unwrap();
     let reg = ToolRegistry::new();
-    let ctx_for = |role: SubagentRole| {
+    let ctx_for = |read_only: bool| {
         let mut allowed = Vec::new();
-        if role == SubagentRole::Worker {
+        if !read_only {
             allowed.extend(["edit", "write_file", "apply_patch"].map(String::from));
         }
         ToolContext {
@@ -422,26 +410,23 @@ fn test_subagent_policy_denies_unapproved_actions() {
             extra_dirs: Vec::new(),
         }
     };
-    let deny = |role, name: &str, args: serde_json::Value| {
-        crate::policy::subagent_denial(role, &reg, name, &args, &ctx_for(role)).is_some()
+    let deny = |read_only: bool, name: &str, args: serde_json::Value| {
+        crate::policy::subagent_denial(read_only, true, if read_only { "reader" } else { "writer" }, &reg, name, &args, &ctx_for(read_only)).is_some()
     };
     let sh = |c: &str| serde_json::json!({ "command": c });
 
-    let scout = SubagentRole::Scout;
-    assert!(!deny(scout, "read_file", serde_json::json!({"file_path": "src/main.rs"})));
-    assert!(deny(scout, "read_file", serde_json::json!({"file_path": "/etc/hostname"})));
-    assert!(!deny(scout, "run_shell_command", sh("ls -la")));
-    assert!(deny(scout, "run_shell_command", sh("cargo build")));
-    assert!(deny(scout, "run_shell_command", sh("sudo ls")));
+    assert!(!deny(true, "read_file", serde_json::json!({"file_path": "src/main.rs"})));
+    assert!(deny(true, "read_file", serde_json::json!({"file_path": "/etc/hostname"})));
+    assert!(!deny(true, "run_shell_command", sh("ls -la")));
+    assert!(deny(true, "run_shell_command", sh("cargo build")));
+    assert!(deny(true, "run_shell_command", sh("sudo ls")));
 
-    let worker = SubagentRole::Worker;
-    assert!(!deny(worker, "run_shell_command", sh("cargo build")));
-    assert!(deny(worker, "run_shell_command", sh("sudo apt-get update")));
-    assert!(!deny(worker, "write_file", serde_json::json!({"file_path": "src/a.rs", "content": "x"})));
-    assert!(deny(worker, "write_file", serde_json::json!({"file_path": "/etc/motd", "content": "x"})));
-    // Reading a web page needs no approval for anyone, like a search.
-    assert!(!deny(worker, "web_fetch", serde_json::json!({"url": "https://example.org"})));
-    assert!(!deny(scout, "web_fetch", serde_json::json!({"url": "https://example.org"})));
+    assert!(!deny(false, "run_shell_command", sh("cargo build")));
+    assert!(deny(false, "run_shell_command", sh("sudo apt-get update")));
+    assert!(!deny(false, "write_file", serde_json::json!({"file_path": "src/a.rs", "content": "x"})));
+    assert!(deny(false, "write_file", serde_json::json!({"file_path": "/etc/motd", "content": "x"})));
+    assert!(!deny(false, "web_fetch", serde_json::json!({"url": "https://example.org"})));
+    assert!(!deny(true, "web_fetch", serde_json::json!({"url": "https://example.org"})));
     let _ = std::fs::remove_dir_all(&ws);
 }
 
@@ -456,14 +441,14 @@ async fn test_llm_loop_forces_synthesis_after_turn_limit() {
     let workspace = std::env::temp_dir();
     let mut trace = ForensicTrace::new(
         "sub_test_turn_limit",
-        SubagentRole::Scout,
+        "Repo Mapper",
         "map the repo",
         &workspace,
     );
 
     let result = run_subagent_llm_loop_with(
         "sub_test_turn_limit",
-        SubagentRole::Scout,
+        "Repo Mapper",
         "map the repo",
         &workspace,
         &[],
@@ -482,7 +467,7 @@ async fn test_llm_loop_forces_synthesis_after_turn_limit() {
     assert_ne!(out, DEFAULT_TURN_LIMIT_MESSAGE);
 
     let calls = mock.calls.lock().unwrap();
-    let expected_turns = max_turns_for_role(SubagentRole::Scout);
+    let expected_turns = effective_max_turns(None);
     assert_eq!(
         calls.len(),
         expected_turns + 1,
@@ -569,7 +554,7 @@ async fn wait_returns_a_snapshot_instead_of_holding_the_turn() {
     };
     let task_id = {
         let mut mgr = get_subagent_manager().lock().unwrap_or_else(|e| e.into_inner());
-        mgr.register(SubagentRole::Scout, "still working".to_string())
+        mgr.register("Reader", "still working".to_string())
     };
 
     let started = std::time::Instant::now();
@@ -602,7 +587,7 @@ async fn a_report_returned_by_wait_is_not_delivered_a_second_time() {
     };
     let task_id = {
         let mut mgr = get_subagent_manager().lock().unwrap_or_else(|e| e.into_inner());
-        let id = mgr.register(SubagentRole::Scout, "already done".to_string());
+        let id = mgr.register("Reader", "already done".to_string());
         mgr.complete(&id, "hallazgo final".to_string());
         id
     };
@@ -679,10 +664,10 @@ async fn subagent_adopts_compacted_messages_instead_of_recompacting_every_turn()
     let backend = CompactingSubagentBackend {
         seen_lengths: std::sync::Mutex::new(Vec::new()),
     };
-    let mut trace = ForensicTrace::new("sub_compact_test", SubagentRole::Scout, "check repo", Path::new("/tmp"));
+    let mut trace = ForensicTrace::new("sub_compact_test", "Repo Reader", "check repo", Path::new("/tmp"));
     let out = run_subagent_llm_loop_with(
         "sub_compact_test",
-        SubagentRole::Scout,
+        "Repo Reader",
         "check repo",
         Path::new("/tmp"),
         &[],
@@ -700,4 +685,37 @@ async fn subagent_adopts_compacted_messages_instead_of_recompacting_every_turn()
     assert!(seen[1].1, "turn 2 must carry the compacted summary instead of discarding ContextCompacted");
     // Turn 2 should have: system(role) + user(compacted root) + system(summary) + assistant(call) + tool(res) = 5
     assert_eq!(seen[1].0, 5);
+}
+
+#[tokio::test]
+async fn parallel_action_dispatches_and_aggregates_batch() {
+    let ctx = ToolContext {
+        workspace_dir: std::env::temp_dir(),
+        yolo_mode: false,
+        yolo_all: false,
+        sudo_password: None,
+        allowed_commands: Vec::new(),
+        extra_dirs: Vec::new(),
+    };
+    let res = SubagentTool
+        .execute(
+            json!({
+                "action": "parallel",
+                "read_only": true,
+                "wait": true,
+                "timeout_secs": 10,
+                "tasks": [
+                    { "role": "Check A", "prompt": "inspect A" },
+                    { "role": "Check B", "prompt": "inspect B" }
+                ]
+            }),
+            &ctx,
+        )
+        .await
+        .expect("parallel should succeed");
+    assert!(!res.is_error, "{}", res.output);
+    assert!(res.output.contains("Parallel batch (2 tasks)"), "{}", res.output);
+    assert!(res.output.contains("Check A"), "{}", res.output);
+    assert!(res.output.contains("Check B"), "{}", res.output);
+    assert!(res.output.contains(OFFLINE_REPORT), "{}", res.output);
 }

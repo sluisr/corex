@@ -88,6 +88,37 @@ fn externalize_with_memo(
     }
 }
 
+pub const DEEPSEEK_INLINE_IMAGES_MAX_BYTES: usize = 24 * 1024 * 1024;
+
+pub fn inline_image_bytes(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .filter_map(|m| match m.content.as_ref() {
+            Some(MessageContent::Parts(parts)) => Some(parts),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|p| p.image_url.as_ref())
+        .filter(|img| img.url.starts_with("data:"))
+        .map(|img| img.url.len())
+        .sum()
+}
+
+pub fn keep_recent_images_for_provider(
+    messages: &mut [Message],
+    keep: usize,
+    dir: Option<&Path>,
+    is_deepseek: bool,
+) {
+    if keep == 0 {
+        return;
+    }
+    if is_deepseek && inline_image_bytes(messages) <= DEEPSEEK_INLINE_IMAGES_MAX_BYTES {
+        return;
+    }
+    keep_recent_images(messages, keep, dir);
+}
+
 pub fn keep_recent_images(messages: &mut [Message], keep: usize, dir: Option<&Path>) {
     if keep == 0 {
         return;
@@ -326,6 +357,32 @@ mod tests {
         restore_left_out_images(&mut messages);
         assert_eq!(url_of(&messages[0]).as_deref(), Some(original));
         assert_eq!(url_of(&messages[1]).as_deref(), Some("data:image/png;base64,AAAA"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_preserves_inline_images_below_body_cap_for_kv_cache() {
+        let dir = std::env::temp_dir().join(format!("corex_ds_images_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let urls = [
+            "data:image/png;base64,AAAA",
+            "data:image/png;base64,BBBB",
+            "data:image/png;base64,CCCC",
+            "data:image/png;base64,DDDD",
+        ];
+        let mut ds_messages: Vec<Message> = urls.iter().map(|u| with_image(u)).collect();
+        keep_recent_images_for_provider(&mut ds_messages, 2, Some(&dir), true);
+        assert!(
+            ds_messages.iter().all(|m| url_of(m).is_some()),
+            "DeepSeek must not mutate earlier images in-place while below the body cap"
+        );
+
+        let mut other_messages: Vec<Message> = urls.iter().map(|u| with_image(u)).collect();
+        keep_recent_images_for_provider(&mut other_messages, 2, Some(&dir), false);
+        assert_eq!(url_of(&other_messages[0]), None);
+        assert_eq!(url_of(&other_messages[1]), None);
+        assert!(url_of(&other_messages[2]).is_some());
+        assert!(url_of(&other_messages[3]).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

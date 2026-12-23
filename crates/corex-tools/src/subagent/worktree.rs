@@ -32,14 +32,21 @@ impl IsolatedWorktree {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .take(24)
             .collect();
-        let wt_dir = std::env::temp_dir().join(format!(
-            "corex-wt-{}-{}",
+        let base_dir = corex_core::config::corex_runtime_dir().join("worktrees");
+        let _ = corex_core::secure_fs::ensure_private_dir(&base_dir);
+        static NEXT_WT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = NEXT_WT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let nonce = format!("{:08x}", ((ts ^ (ts >> 32)) as u64 ^ seq.wrapping_mul(0x9E37_79B9)) as u32);
+        let wt_dir = base_dir.join(format!(
+            "wt-{}-{}-{}",
             std::process::id(),
-            if safe_id.is_empty() { "task" } else { &safe_id }
+            if safe_id.is_empty() { "task" } else { &safe_id },
+            nonce
         ));
-        if wt_dir.exists() {
-            let _ = std::fs::remove_dir_all(&wt_dir);
-        }
 
         let add = Command::new("git")
             .args(["worktree", "add", "--detach"])
@@ -85,7 +92,44 @@ impl IsolatedWorktree {
         let mut summary = format!("\n\n---\nIsolated worktree changes:\n```\n{status_text}\n```");
         if !diff.is_empty() {
             let clipped = corex_core::types::safe_truncate_str(&diff, 16_000);
-            summary.push_str(&format!("\n```diff\n{clipped}\n```"));
+            if clipped.len() < diff.len() {
+                summary.push_str(&format!(
+                    "\n```diff\n{clipped}\n```\n[... diff truncated: {} bytes omitted ...]",
+                    diff.len() - clipped.len()
+                ));
+            } else {
+                summary.push_str(&format!("\n```diff\n{clipped}\n```"));
+            }
+        }
+        // Also capture untracked new text files before Drop deletes the worktree.
+        if let Ok(untracked_out) = Command::new("git")
+            .args(["ls-files", "--others", "--exclude-standard"])
+            .current_dir(&self.path)
+            .output()
+        {
+            let mut budget = 16_000usize;
+            let untracked = String::from_utf8_lossy(&untracked_out.stdout);
+            for rel in untracked.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if budget == 0 {
+                    summary.push_str("\n[... additional untracked files omitted ...]");
+                    break;
+                }
+                let full = self.path.join(rel);
+                if let Ok(bytes) = std::fs::read(&full) {
+                    if bytes.iter().take(1024).any(|&b| b == 0) {
+                        summary.push_str(&format!("\nNew binary file `{rel}` ({} bytes)", bytes.len()));
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&bytes);
+                    let cap = budget.min(4_000);
+                    let clipped = corex_core::types::safe_truncate_str(&text, cap);
+                    budget = budget.saturating_sub(clipped.len());
+                    summary.push_str(&format!("\nNew file `{rel}`:\n```\n{clipped}\n```"));
+                    if clipped.len() < text.len() {
+                        summary.push_str(&format!("\n[... {} bytes omitted ...]", text.len() - clipped.len()));
+                    }
+                }
+            }
         }
         Some(summary)
     }

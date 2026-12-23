@@ -1,39 +1,27 @@
 use serde_json::Value;
 
-/// Parses JSON from raw LLM output with maximum resilience.
-///
-/// Handles common LLM quirks:
-/// - Markdown code blocks (```json ... ``` or ``` ... ```)
-/// - Surrounding whitespace or leading/trailing commentary
-/// - String-encoded JSON (where the entire payload is a quoted JSON string)
-/// - Trailing commas before `}` or `]`
-/// - Truncated JSON (unclosed strings, braces, or brackets due to token limits)
-/// - Single quotes instead of double quotes for keys and strings
+/// Parses JSON from LLM output, tolerating fences, trailing commas, single quotes, and truncation.
 pub fn parse_lenient_json(raw: &str) -> Result<Value, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Value::Object(serde_json::Map::new()));
     }
 
-    // 1. Direct parse attempt (fast path for valid JSON)
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
         return normalize_parsed_value(v);
     }
 
-    // 2. Strip Markdown code fences if present
     let stripped = strip_markdown_fences(trimmed);
     if let Ok(v) = serde_json::from_str::<Value>(&stripped) {
         return normalize_parsed_value(v);
     }
 
-    // 3. Extract JSON substring between outermost braces '{' ... '}' or brackets '[' ... ']'
     if let Some(extracted) = extract_json_bounds(&stripped) {
         if let Ok(v) = serde_json::from_str::<Value>(&extracted) {
             return normalize_parsed_value(v);
         }
     }
 
-    // 4. Try repairing from the first '{' or '[' to the end (handles truncated JSON with inner braces)
     let repair_source = extract_from_first_container(&stripped).unwrap_or_else(|| stripped.clone());
     if let Ok(repaired) = repair_json_syntax(&repair_source) {
         if let Ok(v) = serde_json::from_str::<Value>(&repaired) {
@@ -41,7 +29,6 @@ pub fn parse_lenient_json(raw: &str) -> Result<Value, String> {
         }
     }
 
-    // 5. Fallback: try repairing the bounded extraction (handles trailing commentary after broken syntax)
     if let Some(extracted) = extract_json_bounds(&stripped) {
         if let Ok(repaired) = repair_json_syntax(&extracted) {
             if let Ok(v) = serde_json::from_str::<Value>(&repaired) {
@@ -61,8 +48,6 @@ pub fn parse_lenient_json(raw: &str) -> Result<Value, String> {
     ))
 }
 
-/// Normalizes parsed values: if the value is a string that itself contains a valid JSON object/array,
-/// unpack it.
 fn normalize_parsed_value(v: Value) -> Result<Value, String> {
     match v {
         Value::String(ref s) => {
@@ -80,7 +65,6 @@ fn normalize_parsed_value(v: Value) -> Result<Value, String> {
     }
 }
 
-/// Strips markdown fences such as ```json ... ``` or ``` ... ```
 fn strip_markdown_fences(s: &str) -> String {
     let mut text = s.trim();
     if text.starts_with("```") {
@@ -96,7 +80,6 @@ fn strip_markdown_fences(s: &str) -> String {
     text.to_string()
 }
 
-/// Extracts content from the first opening brace/bracket to the end of the string.
 fn extract_from_first_container(s: &str) -> Option<String> {
     let first_brace = s.find('{');
     let first_bracket = s.find('[');
@@ -109,7 +92,6 @@ fn extract_from_first_container(s: &str) -> Option<String> {
     Some(s[start_idx..].to_string())
 }
 
-/// Extracts content between the first opening brace/bracket and last closing brace/bracket.
 fn extract_json_bounds(s: &str) -> Option<String> {
     let first_brace = s.find('{');
     let first_bracket = s.find('[');

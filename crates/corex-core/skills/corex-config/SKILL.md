@@ -80,7 +80,7 @@ Project files are read from the directory where `cx` was started, not from paren
 |`/memory show` | See the exact memory block the model receives |
 |`/memory add <text>` | Save `- <text>` to `~/.corex/COREX.md` (personal, applies in every project) and reload |
 |`/memory add --project <text>` | Save it to the private notes of this project (file 8), outside the repository |
-|`/memory reload` (alias `refresh`) | Pick up an edit right away instead of waiting up to 15 s for the cache |
+|`/memory reload` (alias `refresh`) | Reload instruction files into the session immediately (otherwise pinned per session to preserve the KV cache) |
 
 `/memory add` and `save_memory` never write into the repository: personal notes go to `~/.corex/COREX.md` and project notes to the private file, as in deepseek-cli. Rules the team should share belong in `AGENTS.md` / `COREX.md`, edited by hand and committed. Keep `~/.corex/SYSTEM.md` for what you write by hand. The files stay plain Markdown, so you can always open them to review or delete what was added.
 
@@ -182,19 +182,29 @@ Your messages are labelled with the login of the machine (`$USER`) and drawn in 
 ```json
 {
   "user_name": "Luis",
-  "user_color": "#82d7a0"
+  "user_color": "#82d7a0",
+  "user_name_color": "#ff9ec7"
 }
 ```
 * `user_name`: the label in `[Luis] your message`. Spaces are removed and it is cut to 16 characters. Remove the key to go back to the machine's login.
-* `user_color`: the colour of your messages, as `#rrggbb`. An invalid value keeps the default and Corex says so at startup. Pick a light colour for dark terminals and a dark one for light terminals, so it stays readable.
+* `user_color`: the colour of your message text, as `#rrggbb`. An invalid value keeps the default and Corex says so at startup. Pick a light colour for dark terminals and a dark one for light terminals, so it stays readable.
+* `user_name_color`: the colour of the `[user]` badge label itself (`[Luis]`), as `#rrggbb` (defaults to the theme's green).
 
 When the user asks to change their name or the colour of their messages, edit these keys in `~/.corex/settings.json` (keep the other keys as they are) and tell them to restart `cx`: settings are read at startup.
 
 ### Images sent to the model (`recent_images`)
 Screenshots stay in the session (saved as files under `~/.corex/sessions/images/<session id>/`), but each request only carries the newest ones: 3 by default. An older image goes as a note with the path of its saved file, and the agent can look at it again with `read_file` on that path when the user asks about it. Set `"recent_images": 5` (any number) in `~/.corex/settings.json` or a project `.corex/settings.json` to change it, or `0` to send every image as before.
 
-### How much context each request carries (`context_limit_tokens`)
-Every agent step resends the conversation, and DeepSeek and Gemini allow 1M tokens, so by default a long session grows to ~800k before compaction summarizes it. `/context-limit 256k` (or `128k`, `512k`, any number of at least 32k, `auto` to remove it) caps that: each request carries at most the limit and compaction runs at 80% of it. It never raises a model's own window, and it is saved as `"context_limit_tokens"` in `~/.corex/settings.json`. `/context-limit` alone shows the current values; `/context` shows the window in use and where it comes from.
+### How much context each request carries (`context_limit_tokens`, `compact_model`, `max_output_tokens`, `max_turns_per_prompt`)
+Every agent step resends the conversation. On DeepSeek, auto-compaction triggers at **320k tokens** on `deepseek-flash` and **160k tokens** on `deepseek-v4-pro` by default (other 1M models such as Gemini compact at 80% / ~800k). `/context-limit 256k` (or `128k`, `512k`, `1m`, any number of at least 32k, `auto` to remove it) caps what each request sends and compacts at 80% of that cap. It never raises a model's own window, and it is saved as `"context_limit_tokens"` in `~/.corex/settings.json`. Set `"compact_model"` (for example `"deepseek-flash"`) to route compaction summaries through a faster/cheaper model on the same provider (ignored when using a local LLM so private sessions never leak to cloud APIs). Optional `"max_output_tokens"` overrides the per-turn output cap, and `"max_turns_per_prompt"` (default `50`) pauses long autonomous tool loops to protect API credits. For deep debug traces, forensic logs are off by default and can be enabled with `COREX_FORENSIC_LOG=1`. `/context-limit` alone shows the current values; `/context` shows the window in use, breakdown by category, and active `compact_model`.
+
+### Display & Visualizer settings (`/settings` → Display)
+Control how noisy or compact the chat feed looks directly from `/settings` (or in `~/.corex/settings.json` / via `corex_settings`):
+* `tool_logs`: `"off"` (1-line status badge only), `"compact"` (default, bounded preview behind `Ctrl+O`), or `"full"` (always expanded).
+* `log_preview_lines`: visual rows shown per tool output when `tool_logs` is `"compact"` (`3`, `5` default, `10`, `20`, or `0` for all).
+* `edit_diff` & `edit_diff_lines`: toggle inline diffs after file edits and cap visible diff rows (`15` default, `0` for all).
+* `thinking_display`: `"off"`, `"collapsed"` (default `· thought` line), or `"expanded"`.
+* `show_web_activity`: show or hide server-side web activity rows (`Opened` / `Searched`).
 
 ### Where `/export` saves chats (`exports_dir`)
 By default `/export` writes to `~/.corex/exports/<project>/`, where `<project>` is the name of the folder `cx` was started in (`home` when started in the home folder). Files are named by date and chat title, such as `2026-11-09_22-50_check-the-disk.md`, and an export never overwrites an earlier one (`-2`, `-3`… is added).

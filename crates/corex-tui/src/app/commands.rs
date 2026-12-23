@@ -10,6 +10,8 @@ impl App {
         match name {
             "/clear" => {
                 self.cancel_compaction_silent();
+                self.reset_transient_session_work();
+                PromptBuilder::new(&self.workspace_dir).invalidate_cache();
                 self.session.clear_messages();
                 self.invalidate_message_cache();
                 self.clear_selection();
@@ -92,18 +94,22 @@ impl App {
             "/stats" | "/context" => {
                 let cfg = self.llm_client.get_config();
                 let used = self.session.context_tokens();
-                let (window, window_source) = if cfg.model.starts_with("local") {
-                    (24_000, corex_core::WindowSource::Default)
-                } else {
-                    cfg.context_window_with_source()
-                };
+                let (window, window_source) =
+                    if cfg.model.starts_with("local")
+                        && cfg.context_window_tokens.is_none()
+                        && cfg.context_limit_tokens.is_none()
+                    {
+                        (24_000, corex_core::WindowSource::Default)
+                    } else {
+                        cfg.context_window_with_source()
+                    };
                 let full = parts.first() == Some(&"/context")
                     || matches!(parts.get(1).copied(), Some("full" | "limits" | "all"));
                 let limits = full.then(|| ContextLimits {
                     window_source: window_source.label().to_string(),
                     history_cap: cfg.effective_history_limit() as u64,
                 });
-                let msg = stats_report_with_latency(
+                let mut msg = stats_report_with_latency(
                     &self.session.total_usage,
                     used as u64,
                     window as u64,
@@ -111,7 +117,142 @@ impl App {
                     limits.as_ref(),
                     Some(&self.latency),
                 );
+                let live_spend = self.llm_client.spend();
+                if live_spend.cost > 0.0 || live_spend.usage.total_tokens > self.session.total_usage.total_tokens {
+                    let extra_tokens = live_spend
+                        .usage
+                        .total_tokens
+                        .saturating_sub(self.session.total_usage.total_tokens);
+                    msg.push_str(&format!(
+                        "\n\nRun spend (incl. subagents, compaction, /btw & tool APIs):\n- Cost: ~${:.6} USD (saved ${:.6} with KV cache)",
+                        live_spend.cost, live_spend.saved
+                    ));
+                    if extra_tokens > 0 {
+                        msg.push_str(&format!(
+                            "\n- Total run tokens: {} (+{} outside main chat)",
+                            group_thousands(live_spend.usage.total_tokens),
+                            group_thousands(extra_tokens)
+                        ));
+                    }
+                }
+                if full {
+                    let breakdown = self.context_breakdown(&cfg);
+                    msg.push_str("\n\n");
+                    msg.push_str(&breakdown);
+                }
                 self.session.add_message(Message::system(msg));
+                true
+            }
+            "/btw" => {
+                let raw_tail = cmd
+                    .trim_start()
+                    .strip_prefix("/btw")
+                    .unwrap_or("")
+                    .trim();
+                if raw_tail.is_empty() {
+                    self.session.add_message(Message::system(
+                        "Usage: /btw <question> (or /btw copy to copy the last answer).".to_string(),
+                    ));
+                    return true;
+                }
+                if raw_tail.eq_ignore_ascii_case("copy") {
+                    match &self.last_btw_answer {
+                        Some(ans) => match crate::clipboard::copy(ans) {
+                            Ok(_) => {
+                                self.session.add_message(Message::system(
+                                    "Copied last /btw answer to clipboard.".to_string(),
+                                ));
+                            }
+                            Err(err) => {
+                                self.session.add_message(Message::system(format!(
+                                    "Could not copy /btw answer to clipboard: {}",
+                                    err
+                                )));
+                            }
+                        },
+                        None => {
+                            self.session.add_message(Message::system("No /btw answer to copy yet.".to_string()));
+                        }
+                    }
+                    return true;
+                }
+                if self.btw_rx.is_some() {
+                    self.session.add_message(Message::system("A /btw side question is already running.".to_string()));
+                    return true;
+                }
+                let mut side_messages = Vec::with_capacity(self.session.messages.len() + 2);
+                side_messages.push(Message::system(
+                    "Answer the user's side question concisely using the conversation context. Do not call tools or edit files.",
+                ));
+                for m in &self.session.messages {
+                    let keep_system = m.role == "system"
+                        && m.text_content().is_some_and(|c| {
+                            c.contains("<CONTEXT_SUMMARY>") || corex_core::is_runtime_notification(c)
+                        });
+                    if m.role != "system" || keep_system {
+                        side_messages.push(m.clone());
+                    }
+                }
+                side_messages.push(Message::user(format!("[Side question]: {}", raw_tail)));
+                const BTW_MAX_CONTEXT_TOKENS: usize = 24_000;
+                LlmClient::cap_history_with_limit(&mut side_messages, BTW_MAX_CONTEXT_TOKENS);
+                LlmClient::sanitize_tool_call_sequences(&mut side_messages);
+
+                let client = self.llm_client.isolated_side_query();
+                let cancel = CancellationToken::new();
+                let cancel_task = cancel.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.btw_cancel = Some(cancel);
+                self.btw_rx = Some(rx);
+                self.set_status("Answering /btw side question...");
+                tokio::spawn(async move {
+                    let res = match client.stream_chat(side_messages, None, cancel_task.clone()).await {
+                        Ok(mut stream_rx) => {
+                            let mut text = String::new();
+                            let mut err: Option<String> = None;
+                            while let Some(evt) = stream_rx.recv().await {
+                                if cancel_task.is_cancelled() {
+                                    break;
+                                }
+                                match evt {
+                                    corex_core::client::StreamEvent::ContentDelta(d) => text.push_str(&d),
+                                    corex_core::client::StreamEvent::Completed { finish_reason } => {
+                                        if let Some(reason) = finish_reason.as_deref() {
+                                            if matches!(
+                                                reason,
+                                                "content_filter" | "refusal" | "safety" | "SAFETY" | "blocklist" | "prohibited_content"
+                                            ) {
+                                                err = Some(format!(
+                                                    "The provider refused this /btw answer (finish_reason: {reason})."
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    corex_core::client::StreamEvent::Error(e) => {
+                                        err = Some(e);
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if cancel_task.is_cancelled() {
+                                return;
+                            }
+                            match err {
+                                Some(e) => Err(e),
+                                None => Ok(text.trim().to_string()),
+                            }
+                        }
+                        Err(e) => {
+                            if cancel_task.is_cancelled() {
+                                return;
+                            }
+                            Err(e.to_string())
+                        }
+                    };
+                    let _ = tx.send(res);
+                });
                 true
             }
             "/local" => {
@@ -185,11 +326,13 @@ impl App {
                 self.set_status("Checking account balance...");
                 self.is_checking_balance = true;
 
+                self.balance_gen = self.balance_gen.wrapping_add(1);
+                let gen = self.balance_gen;
                 let client = self.llm_client.clone();
                 let tx = self.balance_tx.clone();
                 tokio::spawn(async move {
                     let res = client.check_balance().await.map_err(|e| e.to_string());
-                    let _ = tx.send(res).await;
+                    let _ = tx.send((gen, res)).await;
                 });
                 true
             }
@@ -242,9 +385,13 @@ impl App {
                     }
                     "new" => {
                         let _ = self.session.save();
+                        self.reset_transient_session_work();
+                        PromptBuilder::new(&self.workspace_dir).invalidate_cache();
                         let cfg = self.llm_client.get_config();
                         self.session = Session::new_with_params(&cfg.model, cfg.temperature, &cfg.reasoning_effort, Some(&self.workspace_dir))
                             .with_provider(cfg.active_provider.clone());
+                        self.is_resumed_session = false;
+                        self.acquire_session_lease();
                         self.streaming_text.clear();
                         self.thinking_state.reset();
                         self.cached_session_id.clear();
@@ -307,6 +454,7 @@ impl App {
                 let forked = self.session.fork(tag.clone());
                 let fork_id_short = forked.id.chars().take(8).collect::<String>();
                 self.session = forked;
+                self.acquire_session_lease();
                 self.cached_session_id.clear();
                 self.invalidate_message_cache();
                 self.session.save_async();
@@ -319,9 +467,13 @@ impl App {
             }
             "/new" => {
                 let _ = self.session.save();
+                self.reset_transient_session_work();
+                PromptBuilder::new(&self.workspace_dir).invalidate_cache();
                 let cfg = self.llm_client.get_config();
                 self.session = Session::new_with_params(&cfg.model, cfg.temperature, &cfg.reasoning_effort, Some(&self.workspace_dir))
                     .with_provider(cfg.active_provider.clone());
+                self.is_resumed_session = false;
+                self.acquire_session_lease();
                 self.streaming_text.clear();
                 self.thinking_state.reset();
                 self.cached_session_id.clear();
@@ -588,7 +740,7 @@ impl App {
                 let _ = cfg.save_with_workspace(Some(&self.workspace_dir));
                 self.llm_client.update_config(cfg);
                 let msg = if on {
-                    "DeepSeek server search on: with deepseek-flash and thinking on, the model searches the web and reads the links you send on DeepSeek's side instead of calling web_search and web_fetch. With thinking off, Corex keeps its own tools: DeepSeek takes both kinds of tools together only in thinking mode. Each query and page is billed like the Search and Fetch APIs ($0.75 per 1,000)."
+                    "DeepSeek server search on: with deepseek-flash and thinking on, the model searches the web and reads the links you send on DeepSeek's side instead of calling web_search and web_fetch. With thinking off, Corex keeps its own tools: DeepSeek takes both kinds of tools together only in thinking mode. Server web search and fetch are not billed separately; only model token usage is billed."
                 } else {
                     "DeepSeek server search off: the model uses Corex's web_search and web_fetch tools."
                 };
@@ -662,14 +814,44 @@ impl App {
                             Ok(content) => {
                                 if let Some(hole_idx) = content.find("<FIM_HOLE>") {
                                     let snippet = fim_context_window(&content, hole_idx, FIM_WINDOW_BYTES);
-                                    let prompt = format!(
-                                        "Please perform Fill-in-the-Middle (FIM) code completion for `{}`. Complete the exact code that belongs strictly inside `<FIM_HOLE>`:\n\n```\n{}\n```",
-                                        file_arg,
-                                        snippet
-                                    );
-                                    self.session.add_message(Message::system("FIM prompt loaded. Streaming completion..."));
-                                    corex_core::reset_repeat_guard();
-                                    self.session.add_message(Message::user(prompt));
+                                    let cfg = self.llm_client.get_config();
+                                    let use_deepseek_fim = cfg.is_deepseek_endpoint()
+                                        && !cfg.local_llm_enabled
+                                        && !cfg.endpoint().1.trim().is_empty();
+                                    let native_result = if use_deepseek_fim {
+                                        if let Some((prefix, suffix)) = snippet.split_once("<FIM_HOLE>") {
+                                            let cancel = CancellationToken::new();
+                                            Some(self.llm_client.complete_fim(prefix, suffix, 2_048, cancel).await)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    match native_result {
+                                        Some(Ok(filled)) if !filled.is_empty() => {
+                                            self.session.add_message(Message::system(format!(
+                                                "FIM completion for `{}` (via DeepSeek /beta/completions, non-thinking):",
+                                                file_arg
+                                            )));
+                                            self.session.add_message(Message::assistant(
+                                                format!("```\n{}\n```", filled),
+                                                None,
+                                            ));
+                                        }
+                                        _ => {
+                                            let prompt = format!(
+                                                "Please perform Fill-in-the-Middle (FIM) code completion for `{}`. Complete the exact code that belongs strictly inside `<FIM_HOLE>`:\n\n```\n{}\n```",
+                                                file_arg,
+                                                snippet
+                                            );
+                                            self.session.add_message(Message::system("FIM prompt loaded. Streaming completion..."));
+                                            corex_core::reset_repeat_guard();
+                                            self.autonomous_turns = 0;
+                                            self.paused_by_turn_guard = false;
+                                            self.session.add_message(Message::user(prompt));
+                                        }
+                                    }
                                 } else {
                                     self.session.add_message(Message::system(format!(
                                         "FIM for '{}': Insert `<FIM_HOLE>` at the exact position in `{}` where code should be filled, then run `/fim {}` again.",
@@ -1001,6 +1183,87 @@ impl App {
                             }
                             msg.push_str("\nCommands:\n  /mcp on <name|all>  - Enable an MCP server (or all) and load its tools\n  /mcp off <name|all> - Disable an MCP server (or all) without deleting it\n  /mcp toggle <name>  - Toggle an MCP server on or off\n  /mcp catalog        - Browse available templates\n  /mcp add <name>     - Add new MCP server\n  /mcp remove <name>  - Remove an MCP server\n  /mcp reload         - Re-read settings.json and reconnect active servers");
                             self.session.add_message(Message::system(msg));
+                        }
+                    }
+                }
+                true
+            }
+            "/agents" | "/agent" | "/subagents" => {
+                use crate::agents_dialog::{format_agent_defs, format_agent_details, format_agents_list};
+                let mgr = corex_core::subagent::get_subagent_manager();
+                if parts.len() == 1 {
+                    self.agents_dialog.open();
+                } else {
+                    let sub = parts[1].to_lowercase();
+                    match sub.as_str() {
+                        "list" => {
+                            let guard = mgr.lock().unwrap_or_else(|e| e.into_inner());
+                            self.session.add_message(Message::system(format_agents_list(&guard)));
+                        }
+                        "status" | "log" | "inspect" => {
+                            if let Some(query) = parts.get(2) {
+                                let guard = mgr.lock().unwrap_or_else(|e| e.into_inner());
+                                match guard.resolve_id(query).and_then(|id| guard.get_task(&id)) {
+                                    Some(task) => self.session.add_message(Message::system(format_agent_details(task))),
+                                    None => self.session.add_message(Message::system(format!("Subagent '{query}' not found."))),
+                                }
+                            } else {
+                                self.session.add_message(Message::system("Usage: /agents status <id|#n>"));
+                            }
+                        }
+                        "cancel" | "kill" | "stop" => {
+                            if let Some(target) = parts.get(2) {
+                                let mut guard = mgr.lock().unwrap_or_else(|e| e.into_inner());
+                                if target.eq_ignore_ascii_case("all") {
+                                    let n = guard.cancel_all_active();
+                                    let msg = if n == 0 {
+                                        "No active subagents to cancel.".to_string()
+                                    } else {
+                                        format!("Cancelled {n} active subagent(s).")
+                                    };
+                                    self.session.add_message(Message::system(msg));
+                                } else if let Some(id) = guard.resolve_id(target) {
+                                    if guard.cancel(&id) {
+                                        self.session.add_message(Message::system(format!("Cancelled subagent {id}.")));
+                                    } else {
+                                        self.session.add_message(Message::system(format!("Subagent {id} is already finished.")));
+                                    }
+                                } else {
+                                    self.session.add_message(Message::system(format!("Subagent '{target}' not found.")));
+                                }
+                            } else {
+                                self.session.add_message(Message::system("Usage: /agents cancel <id|#n|all>"));
+                            }
+                        }
+                        "send" | "msg" => {
+                            if parts.len() > 3 {
+                                let target = parts[2];
+                                let body = parts[3..].join(" ");
+                                let mut guard = mgr.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(id) = guard.resolve_id(target) {
+                                    if guard.send_message(&id, "user", body) {
+                                        self.session.add_message(Message::system(format!("Queued inbox message for {id}.")));
+                                    } else {
+                                        self.session.add_message(Message::system(format!("Failed to message {id}.")));
+                                    }
+                                } else {
+                                    self.session.add_message(Message::system(format!("Subagent '{target}' not found.")));
+                                }
+                            } else {
+                                self.session.add_message(Message::system("Usage: /agents send <id|#n> <message>"));
+                            }
+                        }
+                        "defs" | "types" => {
+                            let guard = mgr.lock().unwrap_or_else(|e| e.into_inner());
+                            self.session.add_message(Message::system(format_agent_defs(&guard)));
+                        }
+                        _ => {
+                            let guard = mgr.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(task) = guard.resolve_id(parts[1]).and_then(|id| guard.get_task(&id)) {
+                                self.session.add_message(Message::system(format_agent_details(task)));
+                            } else {
+                                self.session.add_message(Message::system("Usage: /agents [list | status <id|#n> | cancel <id|all> | send <id> <msg> | defs]"));
+                            }
                         }
                     }
                 }
@@ -1530,12 +1793,123 @@ fn parse_token_count(arg: &str) -> Option<usize> {
 }
 
 fn short_tokens(n: usize) -> String {
-    if n >= 1_000_000 && n % 1_000_000 == 0 {
+    if n >= 1_000_000 && n.is_multiple_of(1_000_000) {
         format!("{}M tokens", n / 1_000_000)
     } else if n >= 1_000 {
         format!("{}k tokens", n / 1_000)
     } else {
         format!("{n} tokens")
+    }
+}
+
+impl App {
+    pub(crate) fn context_breakdown(&self, cfg: &corex_core::config::Config) -> String {
+        let mut system_chars = 0usize;
+        let mut user_chars = 0usize;
+        let mut assistant_chars = 0usize;
+        let mut reasoning_chars = 0usize;
+        let mut tool_chars = 0usize;
+        let mut image_sizes: Vec<usize> = Vec::new();
+
+        for m in &self.session.messages {
+            let text_len = m.display_text().map(|s| s.chars().count()).unwrap_or(0);
+            if let Some(ref r) = m.reasoning_content {
+                reasoning_chars += r.chars().count();
+            }
+            if let Some(ref calls) = m.tool_calls {
+                for call in calls {
+                    assistant_chars +=
+                        call.function.name.chars().count() + call.function.arguments.chars().count();
+                }
+            }
+            if let Some(corex_core::types::MessageContent::Parts(parts)) = &m.content {
+                for p in parts {
+                    if let Some(ref img) = p.image_url {
+                        image_sizes.push(img.url.len());
+                    }
+                }
+            }
+            match m.role.as_str() {
+                "system" => {
+                    // Only system messages sent to the model count toward context usage.
+                    let sent = m.text_content().is_some_and(|c| {
+                        c.contains("<CONTEXT_SUMMARY>") || corex_core::is_runtime_notification(c)
+                    });
+                    if sent {
+                        system_chars += text_len;
+                    }
+                }
+                "user" => user_chars += text_len,
+                "assistant" => assistant_chars += text_len,
+                "tool" => tool_chars += text_len,
+                _ => {}
+            }
+        }
+
+        // Only the most recent `cfg.recent_images` images stay inline when sent (0 = keep all).
+        let active_images = if cfg.recent_images == 0 {
+            image_sizes.len()
+        } else {
+            image_sizes.len().min(cfg.recent_images)
+        };
+        let active_image_bytes: usize = image_sizes
+            .iter()
+            .rev()
+            .take(active_images)
+            .sum();
+
+        let tool_defs = self.active_tool_definitions();
+        let schema_chars: usize = tool_defs
+            .iter()
+            .map(|d| serde_json::to_string(d).map(|s| s.chars().count()).unwrap_or(0))
+            .sum();
+
+        let est = |chars: usize| chars / 4;
+        let est_total = est(
+            system_chars + user_chars + assistant_chars + reasoning_chars + tool_chars + schema_chars,
+        );
+        let threshold = cfg.effective_compact_threshold();
+        let headroom = threshold.saturating_sub(self.session.context_tokens());
+
+        let image_line = if active_images < image_sizes.len() {
+            format!(
+                "{} active of {} ({} KB base64)",
+                active_images,
+                image_sizes.len(),
+                group_thousands((active_image_bytes / 1024) as u64)
+            )
+        } else {
+            format!(
+                "{} ({} KB base64)",
+                active_images,
+                group_thousands((active_image_bytes / 1024) as u64)
+            )
+        };
+
+        format!(
+            "Context Breakdown (estimated):\n\
+             - Tool schemas ({} tools): ~{} tok\n\
+             - System summaries/events: ~{} tok\n\
+             - User messages:           ~{} tok\n\
+             - Assistant + tool calls:  ~{} tok (+ ~{} tok reasoning)\n\
+             - Tool outputs:            ~{} tok\n\
+             - Inline images:           {}\n\
+             - Estimated total:         ~{} tok\n\
+             - Compact model:           {}\n\
+             - Headroom to compact:     ~{} tok (threshold: {})",
+            tool_defs.len(),
+            group_thousands(est(schema_chars) as u64),
+            group_thousands(est(system_chars) as u64),
+            group_thousands(est(user_chars) as u64),
+            group_thousands(est(assistant_chars) as u64),
+            group_thousands(est(reasoning_chars) as u64),
+            group_thousands(est(tool_chars) as u64),
+            image_line,
+            group_thousands(est_total as u64),
+            cfg.effective_compact_model(),
+            group_thousands(headroom as u64),
+            group_thousands(threshold as u64)
+        )
     }
 }
 

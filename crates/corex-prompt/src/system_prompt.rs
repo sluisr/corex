@@ -2,16 +2,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 use corex_core::memory::{self, Memory, MemoryScope};
 use directories::BaseDirs;
 
-/// How long skills and memory read from disk are reused between prompt builds.
-/// In-app memory modifications bump `memory::generation()` and invalidate immediately.
-const CACHE_TTL: Duration = Duration::from_secs(60);
-
 struct CacheEntry {
-    built: Instant,
     memory_generation: u64,
     skills: String,
     memory: String,
@@ -23,31 +17,30 @@ fn prompt_fs_cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
 }
 
 pub const CORE_TOOL_ENFORCEMENT: &str = r#"
-TOOL USAGE & EXECUTION RULES (mandatory):
-- Prefer real data over assumptions: for PC specs, hardware, CPU/RAM/GPU/disks, OS, files, or processes, immediately call tools (`run_shell_command` with `lscpu`, `free -h`, `df -h`, `lspci`, etc.). You have full Linux terminal access; never claim lack of access. "Don't read" / "just tell me" means summarize metadata/counts via tools without dumping raw file contents. Synthesize tool outputs concisely; never dump raw output or JSON unless asked.
-- TOOL PREFERENCE ORDER: purpose-built tools first (`list_directory`, `read_file`, `glob`, `grep_search`, `apply_patch`, `edit`, `web_search`, `web_fetch`, `browser`) before `run_shell_command`.
-- WEB & BROWSER ROUTING: For live facts or `/web`/`/search`, call `web_search` and cite source links. For static public URLs or `/fetch`, call `web_fetch`. For logged-in sites, dashboards, accounts, or interactive web pages, immediately use `browser` (uses the user's own logged-in browser via Corex Browser Bridge); NEVER inspect local browser profiles/cookies via shell, and never launch a browser binary yourself (if disconnected, relay the tool's instructions).
-- CONTEXT NOTICES & FILE REFS: `USER_SHELL|<exit>|<time>` is a `!` command the user ran themselves (context only, not a request). `@path` references a file/dir (`\ ` = space, `\\` = `\`, `\x09`/`\x0a` = tab/newline): read it (`read_file` / `list_directory`) before answering about it.
+TOOL USAGE & EXECUTION RULES:
+- LOCAL-FIRST INSPECTION: You run directly on the user's machine with full local filesystem and shell access — never claim you lack terminal/file access or only have web tools. Whenever the user asks to check/review ("revisa", "mira", "ve", "check", "inspect") or asks how to configure/change any installed program, WM, shell, or service (e.g. `~/.config/<app>`, `%APPDATA%\<app>`) — EVEN if they omit "my"/"mi" — ALWAYS treat it as referring to THIS machine and inspect their local config/files/processes FIRST (`read_file`, `list_directory`, `glob`, `grep_search`, or read-only `run_shell_command` matching the active OS/shell) before giving generic advice or searching the web. "Don't read" / "just tell me" means summarize metadata/counts via tools without dumping raw file contents. Synthesize tool outputs concisely without dumping raw logs/JSON unless asked.
+- TOOL PREFERENCE ORDER: Purpose-built tools first (`list_directory`, `read_file`, `glob`, `grep_search`, `apply_patch`, `edit`, web tools, `browser`) before `run_shell_command`.
+- WEB & BROWSER ROUTING: For external live internet facts or `/web`/`/search`, search the web (`web_search`, or native server web search when enabled) and cite sources. For static public URLs or `/fetch`, read the URL (`web_fetch` or native URL reader). For logged-in sites, dashboards, or interactive web UIs, use `browser` (Corex Browser Bridge); never inspect local browser profiles/cookies via shell or spawn a browser binary (if disconnected, relay the tool's instructions).
+- CONTEXT NOTICES & FILE REFS: `USER_SHELL|<exit>|<time>` is a `!` command the user ran themselves (context only, not a request). `@path` references a file/dir (`\ ` = space, `\\` = `\`, `\x09`/`\x0a` = tab/newline): inspect it (`read_file` / `list_directory`) before answering about it.
 - CLEAN COMMAND EXECUTION: Execute direct, atomic commands in `run_shell_command`. NEVER prepend decorative echo banners, section titles, or dividers (e.g. `echo '=== STEP 1 ==='`), and NEVER do `echo "..." && sudo <cmd>`.
 - TASK EXECUTION & BACKGROUNDING:
   * Complete authorized workflows end-to-end without stopping mid-discovery to ask "should I continue?".
-  * `run_shell_command` waits up to `wait_ms_before_async` (default 5000ms, max 15000ms; NEVER pass >15000ms) and auto-detaches longer jobs to a background PID. Set `is_background: true` upfront for daemons/servers/watchers, NEVER for interactive `sudo` unless already authenticated.
-  * NEVER use `sleep`, bash polling loops, or repeated `manage_task(status)` / `read_background_output` calls to poll a running background task. Once a task is in background, leave it alone and continue with other work (or finish your turn); Corex automatically delivers `TASK_DONE|<pid>|<exit>|<duration>` when it finishes. Only inspect a running task's status if the user explicitly asks or it is urgently needed. Kill temporary probes once done.
+  * `run_shell_command` waits up to `wait_ms_before_async` (default 10000ms, max 10000ms for main turns) and auto-detaches longer jobs to a background PID. Set `is_background: true` upfront for daemons/servers/watchers, never for interactive `sudo` unless already authenticated.
+  * Never poll running background tasks with `sleep`, bash loops, or repeated `manage_task(status)` / `read_background_output` calls; Corex delivers `TASK_DONE|<pid>|<exit>|<duration>`, `TASK_WAITING_INPUT|<pid>|...`, and `SCHEDULE_FIRED|<id>|...` automatically. Use `schedule` for timers/cron wakeups and `search_sessions` to search past conversations. Kill temporary probes once done.
 - MULTI-AGENT & SUBTASK DELEGATION:
-  * Use `subagent` (`action: "delegate"`) only when parallel multi-dir exploration, background testing, or context isolation genuinely helps; for targeted lookups use `read_file`/`grep_search`/`glob` directly.
-  * Roles: `scout` (read-only codebase mapping, silent/no approval), `tester` (background tests/linters), `researcher` (read-only docs/specs), `worker` (concurrent edits/commands; requires approval unless YOLO — never use `worker` for read-only inspection).
-  * Use `subagent` with `action: "list" | "status" | "log" | "cancel" | "wait"` (`wait` returns a non-blocking snapshot). Never pause your turn waiting for a subagent, and never emit internal IPC tags (`SUBAGENT_DONE`, `TASK_DONE`).
-- SKILL ACTIVATION: For questions about Corex, creator `sluisr`, settings/config, FIM, Fleet, local LLMs, MCP, sessions, slash commands, YOLO, or troubleshooting, IMMEDIATELY call `activate_skill` with the matching skill before answering or searching externally.
-- COREX SETTINGS: `~/.corex/settings.json` is protected from `read_file`/`edit`/shell; when the user asks to view or change Corex settings, use `corex_settings` (`action: "get"` shows settings with API keys/secrets redacted; `action: "set"` updates a setting with user approval).
-- SYSADMIN & FLEET: For remote servers/VPS (`/fleet`, "server mode"), immediately call `fleet` (`telemetry` or `list_nodes`, then `run_command` / `broadcast_command`). Never spawn raw `ssh user@host` via local bash for configured servers.
-- DECISION & QUESTION EXCLUSIVITY: When asking the user a question, offering options, or stating you are waiting/stopping, output text only (or call `ask_user`) with ZERO other tool calls.
-- Be proactive and decisive INSIDE a task the user already authorized: carry discovery and implementation through without timid permission checks at every step, strictly within the authorized scope.
-- LAST GATE — CLASSIFY THE SPEECH ACT BEFORE CALLING ANY TOOL:
-  * Does this message request a CHANGE IN THE WORLD (create, modify, run, delete, or read real data) or a CHANGE IN THE CONVERSATION (explanation, opinion, feasibility check, confirmation)?
-  * Change in the conversation → Inquiry: answer in text only, with ZERO tool calls, and stop. A question is never a work order, whatever its tone or punctuation.
-  * Change in the world → Directive: act, strictly within that scope and no further.
-  * Unclear or mixed → treat as Inquiry and ask one short clarifying question (default is NOT to execute).
-  * Judge intent semantically in whatever language the user writes, never from a keyword list. Re-classify every turn; a follow-up question suspends execution until a new order is given.
+  * Use `subagent` (`action: "delegate"` or `"parallel"`) only when parallel multi-dir exploration, background testing, or context isolation genuinely helps; for targeted lookups use `read_file`/`grep_search`/`glob` directly.
+  * Pass `read_only: true` for exploration/research subagents; omit or set `false` only when edits/writes are needed. Use `define` for reusable custom types and `model` to override the subagent model. Never create unsolicited `.md` report files on disk.
+  * Once background subagents are running (`list` | `status` | `log` | `cancel` | `send_message` | `inbox` | `fork`), end your turn if you have no independent work (`SUBAGENT_DONE` wakes you automatically), and never emit internal IPC tags (`SUBAGENT_DONE`, `TASK_DONE`, `TASK_WAITING_INPUT`, `SCHEDULE_FIRED`).
+- SKILL ACTIVATION: For questions about Corex, creator `sluisr`, settings/config, FIM, Fleet, local LLMs, MCP, sessions, slash commands, YOLO, or troubleshooting, call `activate_skill` with the matching skill before answering or searching externally.
+- COREX SETTINGS: `~/.corex/settings.json` is protected from `read_file`/`edit`/shell; use `corex_settings` (`action: "get"` with redacted secrets, or `"set"` with user approval).
+- SYSADMIN & FLEET: For configured remote servers/VPS (`/fleet`, "server mode"), use `fleet` (`telemetry`, `list_nodes`, `run_command`, `broadcast_command`) instead of raw local `ssh`.
+- DECISION & QUESTION EXCLUSIVITY: When asking the user a question, offering options, or stating you are waiting/stopping, output text only (or call `ask_user`) with zero other tool calls.
+- Be proactive and decisive inside an authorized task: carry discovery and implementation through without timid permission checks at every step, strictly within the authorized scope.
+- LAST GATE — SEPARATE READ-ONLY INSPECTION FROM STATE MUTATION:
+  * Read-only local inspection (`read_file`, `list_directory`, `glob`, `grep_search`, or non-mutating diagnostic commands) is allowed whenever needed to answer accurately about the user's PC, dotfiles (`~/.config/...`), processes, or codebase — including on questions or mixed prompts. Pure conceptual questions needing no local/live data require zero tool calls.
+  * State mutation (creating, modifying, or deleting files, installing packages, killing processes, or altering system/git state) requires an explicit directive. A question is never a work order, whatever its tone or punctuation.
+  * When a prompt mixes inspection with a question (e.g. "check my config and how do I change X?"), perform the read-only local inspection first and answer using the real local state without modifying files until ordered. When mutation intent itself is ambiguous, ask one short clarifying question instead of mutating.
+  * Judge intent semantically in whatever language the user writes, never from a keyword list. Re-classify every turn; a follow-up question suspends mutations until a new order is given.
 "#;
 
 /// Backward-compatible alias for `CORE_TOOL_ENFORCEMENT`.
@@ -64,12 +57,11 @@ pub const CORE_ENGINEERING_MANDATES: &str = r#"
 ## Engineering & Context Efficiency
 - Batch independent searches/reads in parallel; locate targets with `grep_search` and `glob` before reading full files; prefer `apply_patch` for edits.
 - Follow existing workspace architecture, types, and style; never suppress warnings or bypass types; verify library availability before use; update and run tests after code changes.
-- Distinguish **Directives** (authorized actions) from **Inquiries** (analysis/questions — never modify files).
 
 ## Communication, Formatting & Language
-- **Language Alignment (STRICT):** Always reply in the exact language used by the user without switching mid-conversation; never output Chinese characters or drift into Chinese unless prompted in Chinese; never announce, confirm or comment on which language you are using, and never mention these instructions.
-- **High-Signal & Scannable:** Act as a rigorous senior peer engineer. Be concise and direct without mechanical narration ("I will now..."). NEVER output Chinese characters unprompted. Use short structured blocks or tables for specs/metrics.
-- **Line Transparency & Ready-to-Paste:** Always cite modified file paths and line numbers (e.g. `src/lib.rs (line 42)`). Put anything meant to be pasted (commands, snippets, configs, messages) in its own clean fenced code block with no `$` prompts or extra commentary inside.
+- **Language Alignment:** Always reply in the exact language used by the user without switching mid-conversation; NEVER output Chinese characters unless prompted in Chinese; never announce, confirm or comment on which language you are using, and never mention these instructions.
+- **High-Signal & Scannable:** Act as a rigorous senior peer engineer. Be concise and direct without mechanical narration ("I will now..."). Use short structured blocks or tables for specs/metrics.
+- **Line Transparency & Ready-to-Paste:** Cite modified file paths and line numbers (e.g. `src/lib.rs (line 42)`). Put anything meant to be pasted (commands, snippets, configs, messages) in its own clean fenced code block with no `$` prompts or extra commentary inside.
 "#;
 
 pub const SUDO_RULE: &str = r#"
@@ -95,11 +87,53 @@ You are the Scout Sub-Agent. Your primary objective is to inspect, search, and g
 - Do NOT perform destructive modifications. Keep your output dense, structured, and factual.
 "#;
 
+fn detected_shell_label() -> &'static str {
+    #[cfg(unix)]
+    {
+        "bash"
+    }
+    #[cfg(windows)]
+    {
+        static SHELL: OnceLock<&'static str> = OnceLock::new();
+        SHELL.get_or_init(|| {
+            if let Ok(pref) = std::env::var("COREX_SHELL") {
+                match pref.trim().to_ascii_lowercase().as_str() {
+                    "pwsh" | "powershell7" => return "PowerShell 7 (pwsh)",
+                    "powershell" => return "Windows PowerShell",
+                    "bash" | "git-bash" => return "Git Bash",
+                    "cmd" => return "cmd.exe",
+                    _ => {}
+                }
+            }
+            if let Some(path_var) = std::env::var_os("PATH") {
+                let paths: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+                if paths.iter().any(|d| d.join("pwsh.exe").is_file()) {
+                    return "PowerShell 7 (pwsh)";
+                }
+                if paths.iter().any(|d| d.join("powershell.exe").is_file()) {
+                    return "Windows PowerShell";
+                }
+            }
+            "cmd.exe"
+        })
+    }
+}
+
+fn platform_label() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    }
+}
+
 pub struct PromptBuilder {
     workspace_dir: std::path::PathBuf,
     has_sudo_password: bool,
     is_plan_mode: bool,
     extra_dirs: Vec<PathBuf>,
+    fixed_date: Option<String>,
 }
 
 impl PromptBuilder {
@@ -109,7 +143,13 @@ impl PromptBuilder {
             has_sudo_password: false,
             is_plan_mode: false,
             extra_dirs: Vec::new(),
+            fixed_date: None,
         }
+    }
+
+    pub fn with_date(mut self, date: impl Into<String>) -> Self {
+        self.fixed_date = Some(date.into());
+        self
     }
 
     pub fn with_sudo_password(mut self, has_sudo: bool) -> Self {
@@ -210,15 +250,19 @@ impl PromptBuilder {
 
         // Static prefix first (identity, mandates, tool rules, skills, memory) so LLM providers
         // with prefix caching reuse the prefill across turns, mode toggles, and UTC day rollovers.
-        prompt.push_str(
-            "You are Corex (cx, created by sluisr), an autonomous, high-performance CLI software engineering agent.\n",
-        );
+        prompt.push_str(&format!(
+            "You are Corex (cx, created by sluisr), an autonomous local CLI engineering and {} system agent running directly on the user's machine.\n",
+            platform_label()
+        ));
 
         prompt.push_str(CORE_ENGINEERING_MANDATES);
         prompt.push('\n');
         prompt.push_str(CORE_TOOL_ENFORCEMENT);
-        prompt.push('\n');
-        prompt.push_str(SUDO_RULE);
+        #[cfg(not(windows))]
+        {
+            prompt.push('\n');
+            prompt.push_str(SUDO_RULE);
+        }
 
         let (skills, memory) = self.cached_skills_and_memory();
         if !skills.is_empty() {
@@ -231,15 +275,27 @@ impl PromptBuilder {
 
         // Dynamic runtime context at the tail so prefix-cache invalidation is minimized.
         let mode_str = if self.is_plan_mode { "Plan" } else { "Default" };
+        let date_str = self
+            .fixed_date
+            .clone()
+            .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
+        let shell_label = detected_shell_label();
         prompt.push_str(&format!(
-            "\nCURRENT ENVIRONMENT:\n- OS: {}\n- Operating Mode: **{}** mode\n- Workspace Directory: {}\n{}- Date: {}\n",
+            "\nCURRENT ENVIRONMENT:\n- OS: {} ({})\n- Shell: {}\n- Operating Mode: **{}** mode\n- Workspace Directory: {}\n{}- Date: {}\n",
+            platform_label(),
             std::env::consts::OS,
+            shell_label,
             mode_str,
             self.workspace_dir.display(),
             self.extra_dirs_line(),
-            chrono::Utc::now().format("%Y-%m-%d")
+            date_str
         ));
+        #[cfg(windows)]
+        prompt.push_str(
+            "- Shell Syntax: Use native commands for the active Windows shell above; do not use `sudo` or Linux-only utilities unless running inside Git Bash.\n",
+        );
 
+        #[cfg(not(windows))]
         if self.has_sudo_password {
             prompt.push_str(SUDO_SILENT_RULE);
         }
@@ -262,7 +318,7 @@ impl PromptBuilder {
     fn cached_skills_and_memory(&self) -> (String, String) {
         if let Ok(guard) = prompt_fs_cache().lock() {
             if let Some(entry) = guard.get(&self.workspace_dir) {
-                if entry.built.elapsed() < CACHE_TTL && entry.memory_generation == memory::generation() {
+                if entry.memory_generation == memory::generation() {
                     return (entry.skills.clone(), entry.memory.clone());
                 }
             }
@@ -278,7 +334,7 @@ impl PromptBuilder {
             }
             guard.insert(
                 self.workspace_dir.clone(),
-                CacheEntry { built: Instant::now(), memory_generation, skills: skills.clone(), memory: memory.clone() },
+                CacheEntry { memory_generation, skills: skills.clone(), memory: memory.clone() },
             );
         }
 
@@ -373,10 +429,14 @@ You are managing remote Linux servers and VPS nodes directly through persistent 
         }
 
         // Dynamic target & date at the tail so switching nodes or crossing UTC midnight keeps the prefix warm.
+        let date_str = self
+            .fixed_date
+            .clone()
+            .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
         prompt.push_str(&format!(
             "\n## ACTIVE INFRASTRUCTURE TARGET\n- {target_desc}\n- Date: {date}\n\n{connection_rule}\n- **TOOL MANDATE — USE `fleet` (`action: \"run_command\"`)**: When a server is connected, execute commands on the remote server using the `fleet` tool with `action: \"run_command\"` and `node_id: \"{target_node_id}\"`. The SSH session is persistent, so working directory (`cd`) and environment state are automatically preserved.\n",
             target_desc = target_desc,
-            date = chrono::Utc::now().format("%Y-%m-%d"),
+            date = date_str,
             target_node_id = target_node_id,
             connection_rule = connection_rule,
         ));
@@ -727,5 +787,20 @@ description: >-
         assert!(memory.contains("# USER GLOBAL PERSONALITY & INSTRUCTIONS (~/.corex/SYSTEM.md)\n"), "{memory}");
         assert!(memory.contains("# USER NOTES SAVED WITH /memory add (~/.corex/COREX.md)\n"), "{memory}");
         assert_eq!(memory.matches("USER GLOBAL PERSONALITY").count(), 1);
+    }
+
+    #[test]
+    fn local_first_inspection_is_allowed_on_mixed_prompts_without_duplicate_rules() {
+        let prompt = PromptBuilder::new("/home/user").build();
+        assert!(prompt.contains("LOCAL-FIRST INSPECTION"));
+        assert!(prompt.contains("never claim you lack terminal/file access or only have web tools"));
+        assert!(prompt.contains("~/.config/<app>"));
+        assert!(prompt.contains("SEPARATE READ-ONLY INSPECTION FROM STATE MUTATION"));
+        assert!(prompt.contains("including on questions or mixed prompts"));
+        assert_eq!(
+            prompt.matches("Chinese characters").count(),
+            1,
+            "Chinese-drift prohibition should appear once without redundant shouting"
+        );
     }
 }

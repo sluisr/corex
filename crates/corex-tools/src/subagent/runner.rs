@@ -2,20 +2,20 @@
 
 use std::path::{Path, PathBuf};
 use async_trait::async_trait;
-use corex_core::subagent::{get_subagent_manager, SubagentRole};
+use corex_core::subagent::get_subagent_manager;
 use corex_core::client::{LlmClient, StreamEvent};
 use corex_core::types::{Message, MessageContent, ToolCall, FunctionCall, ToolDefinition};
 use crate::registry::ToolRegistry;
 use crate::types::ToolContext;
 
 #[cfg(not(test))]
-use super::get_subagent_llm_client;
+use super::get_subagent_llm_client_for_model;
 
 /// Forensic tracer that records every decision step, shell execution, exit code, and timing
 /// for a delegated subagent, persisting an exhaustive audit log on completion.
 pub(super) struct ForensicTrace {
     task_id: String,
-    role: SubagentRole,
+    role: String,
     prompt: String,
     workspace: PathBuf,
     started_at: chrono::DateTime<chrono::Utc>,
@@ -23,10 +23,10 @@ pub(super) struct ForensicTrace {
 }
 
 impl ForensicTrace {
-    pub(super) fn new(task_id: &str, role: SubagentRole, prompt: &str, workspace: &Path) -> Self {
+    pub(super) fn new(task_id: &str, role: &str, prompt: &str, workspace: &Path) -> Self {
         Self {
             task_id: task_id.to_string(),
-            role,
+            role: role.to_string(),
             prompt: prompt.to_string(),
             workspace: workspace.to_path_buf(),
             started_at: chrono::Utc::now(),
@@ -62,7 +62,7 @@ impl ForensicTrace {
 
         corex_core::ForensicLogger::write_subagent_forensic_log(
             &self.task_id,
-            self.role.as_str(),
+            &self.role,
             status,
             &self.started_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             &finished_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
@@ -77,7 +77,7 @@ impl ForensicTrace {
 
 pub(super) async fn run_subagent_task(
     task_id: &str,
-    role: SubagentRole,
+    role: &str,
     prompt: &str,
     workspace: &Path,
     parent_allowed: &[String],
@@ -89,9 +89,14 @@ pub(super) async fn run_subagent_task(
     #[cfg(test)]
     let result = run_subagent_llm_loop_with(task_id, role, prompt, workspace, parent_allowed, extra_dirs, &OfflineChat, &mut trace).await;
     #[cfg(not(test))]
-    let result = match get_subagent_llm_client(workspace) {
+    let model_override = get_subagent_manager()
+        .lock()
+        .ok()
+        .and_then(|m| m.get_task(task_id).and_then(|t| t.model.clone()));
+    #[cfg(not(test))]
+    let result = match get_subagent_llm_client_for_model(workspace, model_override.as_deref()) {
         Some(client) => {
-            trace.record_step(format!("Starting autonomous LLM execution loop for subagent [{}]", role.as_str().to_uppercase()));
+            trace.record_step(format!("Starting autonomous LLM execution loop for subagent [{}]", role.to_uppercase()));
             run_subagent_llm_loop(task_id, role, prompt, workspace, parent_allowed, extra_dirs, &client, &mut trace)
                 .await
                 .map_err(|e| {
@@ -151,7 +156,7 @@ impl SubagentChatBackend for LlmClient {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_subagent_llm_loop(
     task_id: &str,
-    role: SubagentRole,
+    role: &str,
     prompt: &str,
     workspace: &Path,
     parent_allowed: &[String],
@@ -162,10 +167,46 @@ pub(super) async fn run_subagent_llm_loop(
     run_subagent_llm_loop_with(task_id, role, prompt, workspace, parent_allowed, extra_dirs, client, trace).await
 }
 
+use std::sync::atomic::AtomicBool;
+
+tokio::task_local! {
+    /// Active `(subagent_id, depth)` of the currently executing subagent task, preventing any
+    /// nested subagent from forging or omitting `parent_id` to escape `MAX_SUBAGENT_DEPTH`.
+    pub(super) static CURRENT_SUBAGENT_CONTEXT: (String, u8);
+}
+
+pub(super) fn current_subagent_context() -> Option<(String, u8)> {
+    CURRENT_SUBAGENT_CONTEXT.try_with(|ctx| ctx.clone()).ok()
+}
+
+fn set_live_activity(task_id: &str, turn: Option<usize>, activity: String, push_step: bool) {
+    if let Ok(mut mgr) = get_subagent_manager().lock() {
+        mgr.update_activity(task_id, turn, activity, push_step);
+    }
+}
+
+fn summarize_tool_call(name: &str, args_raw: &str) -> String {
+    let detail = corex_core::parse_lenient_json(args_raw).ok().and_then(|v| {
+        for key in ["path", "file_path", "target_file", "pattern", "query", "command", "url", "dir_path", "directory"] {
+            if let Some(s) = v.get(key).and_then(|val| val.as_str()) {
+                let compact = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !compact.is_empty() {
+                    return Some(corex_core::truncate_ellipsis(&compact, 48));
+                }
+            }
+        }
+        None
+    });
+    match detail {
+        Some(d) => format!("{name} {d}"),
+        None => name.to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
     task_id: &str,
-    role: SubagentRole,
+    role: &str,
     prompt: &str,
     workspace: &Path,
     parent_allowed: &[String],
@@ -173,72 +214,78 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
     client: &C,
     trace: &mut ForensicTrace,
 ) -> Result<String, String> {
+    let (
+        read_only,
+        allow_shell,
+        allow_web,
+        allow_subagents,
+        task_system_prompt,
+        task_max_turns,
+        task_depth,
+        existing_history,
+    ) = {
+        let mgr = match get_subagent_manager().lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if let Some(t) = mgr.get_task(task_id) {
+            (
+                t.read_only,
+                t.allow_shell,
+                t.allow_web,
+                t.allow_subagents,
+                t.system_prompt.clone(),
+                t.max_turns,
+                t.depth,
+                t.conversation_history.clone(),
+            )
+        } else {
+            // Fail closed if task metadata disappeared before execution.
+            (true, false, false, false, None, None, 0, Vec::new())
+        }
+    };
+
     let mut sub_reg = ToolRegistry::new();
-    // Prevent recursive subagent spawning
-    sub_reg.unregister("delegate_subagent");
-    sub_reg.unregister("subagent");
-    sub_reg.unregister("invoke_subagent");
-    sub_reg.unregister("manage_subagents");
-    sub_reg.unregister("subagents");
-    sub_reg.unregister("ask_user");
-    // Memory belongs to the user: a subagent reading untrusted content must not persist it.
-    sub_reg.unregister("save_memory");
-    // Images are queued process-wide for the main conversation, never for a subagent.
-    sub_reg.unregister("read_image");
+    let allow_nesting = task_depth < corex_core::subagent::MAX_SUBAGENT_DEPTH && allow_subagents;
+    sub_reg.unregister_canonical(&["ask_user", "save_memory", "read_image", "activate_skill"]);
+    if !allow_nesting {
+        sub_reg.unregister_canonical(&[
+            "subagent",
+            "delegate_subagent",
+            "manage_subagents",
+            "invoke_subagent",
+            "subagents",
+        ]);
+    }
     let text_reader: std::sync::Arc<dyn crate::types::Tool> = std::sync::Arc::new(TextOnlyReadFile);
     sub_reg.register(text_reader.clone());
     sub_reg.register_alias("view_file", text_reader);
-    sub_reg.unregister("activate_skill");
 
-    // Scout and Researcher start without any user approval, so they must not be able to drive
-    // the user's own background processes (type into a REPL/shell, kill a server).
-    if matches!(role, SubagentRole::Scout | SubagentRole::Researcher) {
-        sub_reg.unregister("write_background_input");
-        sub_reg.unregister("kill_background_process");
-        sub_reg.unregister("manage_task");
+    if read_only {
+        sub_reg.unregister_canonical(&[
+            "write_background_input",
+            "kill_background_process",
+            "manage_task",
+            "write_file",
+            "edit",
+            "apply_patch",
+            "schedule",
+            "tracker",
+            "diagnostics",
+        ]);
     }
-
-    match role {
-        SubagentRole::Scout => {
-            sub_reg.unregister("write_file");
-            sub_reg.unregister("edit");
-            sub_reg.unregister("edit_file");
-            sub_reg.unregister("replace");
-            sub_reg.unregister("apply_patch");
-        }
-        SubagentRole::Tester => {
-            sub_reg.unregister("write_file");
-            sub_reg.unregister("edit");
-            sub_reg.unregister("edit_file");
-            sub_reg.unregister("replace");
-            sub_reg.unregister("apply_patch");
-            sub_reg.unregister("web_search");
-            sub_reg.unregister("google_web_search");
-            sub_reg.unregister("web_fetch");
-        }
-        SubagentRole::Researcher => {
-            sub_reg.unregister("write_file");
-            sub_reg.unregister("edit");
-            sub_reg.unregister("edit_file");
-            sub_reg.unregister("replace");
-            sub_reg.unregister("apply_patch");
-            sub_reg.unregister("run_shell_command");
-            sub_reg.unregister("execute_command");
-            sub_reg.unregister("bash");
-        }
-        SubagentRole::Worker => {
-            // Worker retains full tool capabilities
-        }
+    if !allow_shell {
+        sub_reg.unregister_canonical(&["run_shell_command", "diagnostics"]);
+    }
+    if !allow_web {
+        sub_reg.unregister_canonical(&["web_search", "web_fetch", "browser"]);
     }
 
     let tools_defs = sub_reg.list_definitions();
     let sub_reg = std::sync::Arc::new(sub_reg);
 
-    // Subagents never get YOLO mode or the cached sudo password. They inherit the user's
-    // approval rules; an approved Worker may additionally edit files inside the workspace
-    // (the tools still refuse paths outside it, credentials and persistence vectors).
     let mut allowed_commands = parent_allowed.to_vec();
-    if role == SubagentRole::Worker {
+    if !read_only {
         allowed_commands.extend(["edit", "write_file", "apply_patch"].map(String::from));
     }
     let subagent_ctx = ToolContext {
@@ -250,49 +297,33 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
         extra_dirs: extra_dirs.to_vec(),
     };
 
-    let role_instructions = match role {
-        SubagentRole::Scout => {
-            "You are Scout, an autonomous read-only repository and system exploration subagent for Corex.\n\
-             Your responsibility: inspect directories, count items, search symbols, analyze AST/code signatures, check configurations, and inventory system resources accurately as requested.\n\
-             Rules:\n\
-             1. You have read-only access: read_file, read_many_files, grep_search, glob, list_directory, and run_shell_command (for read-only queries like find, wc, ls, du, git status).\n\
-             2. NEVER create, write, edit, or delete any files.\n\
-             3. Report real numbers, exact paths, and verified facts directly from the environment. Do NOT guess or hallucinate.\n\
-             4. Once your investigation is complete, provide a structured and thorough final report answering the user's prompt directly in the language of the prompt."
+    let system_prompt = task_system_prompt.unwrap_or_else(|| {
+        if read_only {
+            format!(
+                "You are {role}, a read-only local subagent for Corex running directly on the user's machine.\n\
+                 Prefer `read_file`, `grep_search`, `glob`, and `list_directory` to inspect real files and report exact, verified facts with paths/line numbers without modifying anything.\n\
+                 Reply strictly in the language of the prompt; never output Chinese characters unless prompted in Chinese."
+            )
+        } else {
+            format!(
+                "You are {role}, an autonomous local subagent for Corex running directly on the user's machine.\n\
+                 Complete the assigned task using purpose-built tools (`read_file`, `grep_search`, `glob`, `apply_patch`, `run_shell_command`), verify results on disk or from command output, and return a concise summary.\n\
+                 Reply strictly in the language of the prompt; never output Chinese characters unless prompted in Chinese."
+            )
         }
-        SubagentRole::Tester => {
-            "You are Tester, an autonomous test runner, compiler checker, and environment verifier subagent for Corex.\n\
-             Your responsibility: verify compiler status, check tool versions, run test suites, or execute verification scripts as requested.\n\
-             Rules:\n\
-             1. You have tools: run_shell_command, read_file, read_many_files, grep_search, glob, list_directory.\n\
-             2. Execute the required commands (e.g. `python3 --version`, `node --version`, `cargo test`, `pytest`, etc.) directly.\n\
-             3. Report exact versions, exit codes, and test pass/fail results faithfully without inventing or assuming.\n\
-             4. Once verification is complete, summarize all results in a clear and concise report in the language of the prompt."
-        }
-        SubagentRole::Researcher => {
-            "You are Researcher, an autonomous technical researcher and documentation subagent for Corex.\n\
-             Your responsibility: research technical specifications, protocols, documentation, and compare technologies/libraries.\n\
-             Rules:\n\
-             1. You have tools: web_search, web_fetch, read_file, read_many_files, grep_search, glob, list_directory.\n\
-             2. Answer the user's specific research question directly (e.g. if asked to compare X vs Y, compare both thoroughly).\n\
-             3. Provide detailed, factual, and verified explanations with citations where appropriate in the language of the prompt."
-        }
-        SubagentRole::Worker => {
-            "You are Worker, an autonomous general-purpose task execution subagent for Corex.\n\
-             Your responsibility: perform assigned development tasks, generate code, create/edit files, and run commands.\n\
-             Rules:\n\
-             1. You have full tool access: run_shell_command, read_file, write_file, edit, apply_patch, grep_search, glob, list_directory, web_search, web_fetch.\n\
-             2. When asked to create or edit files, write the exact requested content to the exact specified paths (never duplicate directory paths or invent placeholder content).\n\
-             3. Always verify files on disk or command outcomes after performing work.\n\
-             4. When finished, provide a concise summary of what was completed and verified in the language of the prompt."
-        }
-    };
+    });
 
     let user_msg = format!("Working directory: {}\n\nTask instruction:\n{}", workspace.display(), prompt);
-    let mut messages = vec![
-        Message::system(role_instructions),
-        Message::user(user_msg),
-    ];
+    let mut messages = if existing_history.is_empty() {
+        vec![
+            Message::system(system_prompt),
+            Message::user(user_msg),
+        ]
+    } else {
+        let mut hist = existing_history;
+        hist.push(Message::user(user_msg));
+        hist
+    };
 
     let cancel_token = {
         let mgr = match get_subagent_manager().lock() {
@@ -301,56 +332,82 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
         };
         mgr.get_cancel_token(task_id).unwrap_or_default()
     };
+    let subagent_taint = std::sync::Arc::new(AtomicBool::new(false));
     let mut turns = 0;
     let mut last_assistant_text = String::new();
-    let max_turns = max_turns_for_role(role);
+    let max_turns = effective_max_turns(task_max_turns);
+
+    let persist_history = |msgs: &[Message]| {
+        if let Ok(mut mgr) = get_subagent_manager().lock() {
+            mgr.save_history(task_id, msgs.to_vec());
+        }
+    };
 
     while turns < max_turns {
         // Check if task was cancelled before starting turn
         if cancel_token.is_cancelled() {
+            persist_history(&messages);
             trace.record_step("Subagent execution cancelled by user");
             return Err("Subagent task was cancelled".to_string());
         }
         {
-            let mgr = match get_subagent_manager().lock() {
+            let mut mgr = match get_subagent_manager().lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
             if let Some(t) = mgr.get_task(task_id) {
                 if !t.status.is_active() {
                     cancel_token.cancel();
+                    mgr.save_history(task_id, messages.clone());
                     trace.record_step("Subagent execution cancelled by user");
                     return Err("Subagent task was cancelled".to_string());
                 }
+            }
+            for msg in mgr.drain_unread_inbox(task_id) {
+                messages.push(Message::user(format!("[Message from {}]: {}", msg.from, msg.text)));
+                trace.record_step(format!("Delivered inbox message from {}", msg.from));
             }
         }
 
         turns += 1;
         trace.record_step(format!("Subagent turn {}/{}", turns, max_turns));
+        set_live_activity(task_id, Some(turns), format!("thinking (turn {turns}/{max_turns})…"), false);
 
-        // (A) Budget nudge: on the penultimate turn, warn the model that its tool-turn
-        // budget is about to run out so it can close gracefully instead of opening yet
-        // another line of investigation it cannot finish.
-        if turns == max_turns - 1 {
+        if turns == max_turns.saturating_sub(1) && max_turns > 1 {
             messages.push(build_budget_nudge());
             trace.record_step("Injected penultimate-turn budget nudge (stop tool use, prepare final report)");
+        } else if turns == max_turns && max_turns > 1 {
+            messages.push(build_forced_synthesis_prompt());
+            trace.record_step("Injected final-turn synthesis prompt (keeping tool prefix intact for KV cache)");
         }
 
         let mut rx = client.stream_turn(messages.clone(), Some(tools_defs.clone()), cancel_token.clone()).await
-            .map_err(|e| format!("LLM stream error: {}", e))?;
+            .map_err(|e| {
+                persist_history(&messages);
+                format!("LLM stream error: {}", e)
+            })?;
 
         let mut assistant_text = String::new();
+        let mut reasoning_text = String::new();
+        let mut server_tool_calls: Option<serde_json::Value> = None;
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut finish_reason: Option<String> = None;
 
         while let Some(evt) = rx.recv().await {
             if cancel_token.is_cancelled() {
+                persist_history(&messages);
                 trace.record_step("Subagent execution cancelled during stream");
                 return Err("Subagent task was cancelled".to_string());
             }
             match evt {
+                StreamEvent::ReasoningDelta(delta) => {
+                    reasoning_text.push_str(&delta);
+                }
                 StreamEvent::ContentDelta(delta) => {
                     assistant_text.push_str(&delta);
+                }
+                StreamEvent::ServerToolCalls(calls) => {
+                    server_tool_calls = Some(calls);
                 }
                 StreamEvent::ToolCallDelta { index, id, name, arguments, extra_content } => {
                     if index > 64 {
@@ -393,6 +450,7 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
                     messages.extend(compacted_messages);
                 }
                 StreamEvent::Error(err) => {
+                    persist_history(&messages);
                     trace.record_step(format!("Stream error: {}", err));
                     return Err(err);
                 }
@@ -414,11 +472,23 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
             } else {
                 assistant_text.trim().to_string()
             };
+            messages.push(Message {
+                role: "assistant".to_string(),
+                content: Some(MessageContent::Text(res.clone())),
+                reasoning_content: (!reasoning_text.is_empty()).then_some(reasoning_text),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                extra_content: None,
+                server_tool_calls: None,
+            });
+            persist_history(&messages);
             trace.record_step("Subagent completed task without requesting additional tool calls");
             return Ok(res);
         }
 
-        // Add assistant turn with tool calls to context
+        // Add assistant turn with tool calls (and intact reasoning_content / server_tool_calls
+        // required by DeepSeek's thinking-mode multi-turn tool spec and KV prefix cache).
         messages.push(Message {
             role: "assistant".to_string(),
             content: if assistant_text.trim().is_empty() {
@@ -426,16 +496,17 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
             } else {
                 Some(MessageContent::Text(assistant_text.clone()))
             },
-            reasoning_content: None,
+            reasoning_content: (!reasoning_text.is_empty()).then_some(reasoning_text),
             tool_calls: Some(tool_calls.clone()),
             tool_call_id: None,
             name: None,
             extra_content: None,
-            server_tool_calls: None,
+            server_tool_calls,
         });
 
         // Execute tool calls concurrently while preserving original call order for tool responses.
         if cancel_token.is_cancelled() {
+            persist_history(&messages);
             trace.record_step("Subagent execution cancelled before tool execution");
             return Err("Subagent task was cancelled".to_string());
         }
@@ -456,6 +527,30 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
 
         let mut results: Vec<Option<CompletedSubagentCall>> = (0..tool_calls.len()).map(|_| None).collect();
         let mut to_run: Vec<PreparedSubagentCall> = Vec::new();
+        let expected_calls: Vec<(usize, String, String)> = tool_calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, c.id.clone(), c.function.name.trim().to_string()))
+            .collect();
+
+        if tool_calls.len() == 1 {
+            let c = &tool_calls[0];
+            let label = summarize_tool_call(c.function.name.trim(), &c.function.arguments);
+            set_live_activity(task_id, Some(turns), label, true);
+        } else {
+            let preview: Vec<String> = tool_calls
+                .iter()
+                .take(3)
+                .map(|c| summarize_tool_call(c.function.name.trim(), &c.function.arguments))
+                .collect();
+            let extra = tool_calls.len().saturating_sub(preview.len());
+            let label = if extra > 0 {
+                format!("{} (+{extra} more)", preview.join(", "))
+            } else {
+                preview.join(", ")
+            };
+            set_live_activity(task_id, Some(turns), label, true);
+        }
 
         for (idx, call) in tool_calls.into_iter().enumerate() {
             let name = call.function.name.trim().to_string();
@@ -473,7 +568,19 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
             } else {
                 match corex_core::parse_lenient_json(args_raw) {
                     Ok(args_val) => {
-                        if let Some(reason) = crate::policy::subagent_denial(role, &sub_reg, &name, &args_val, &subagent_ctx) {
+                        let denial = crate::policy::SCOPED_UNTRUSTED_TAINT
+                            .sync_scope(subagent_taint.clone(), || {
+                                crate::policy::subagent_denial(
+                                    read_only,
+                                    allow_shell,
+                                    role,
+                                    &sub_reg,
+                                    &name,
+                                    &args_val,
+                                    &subagent_ctx,
+                                )
+                            });
+                        if let Some(reason) = denial {
                             results[idx] = Some(CompletedSubagentCall {
                                 name,
                                 call_id: call.id,
@@ -507,9 +614,25 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
         for prep in to_run {
             let reg = sub_reg.clone();
             let ctx = subagent_ctx.clone();
+            let token = cancel_token.clone();
+            let taint = subagent_taint.clone();
+            let sub_ctx = (task_id.to_string(), task_depth);
             join_set.spawn(async move {
                 let start = std::time::Instant::now();
-                let (out_str, is_err) = match reg.execute(&prep.name, prep.args_val, &ctx).await {
+                let (out_str, is_err) = match crate::policy::SCOPED_UNTRUSTED_TAINT
+                    .scope(
+                        taint,
+                        CURRENT_SUBAGENT_CONTEXT.scope(
+                            sub_ctx,
+                            crate::shell::IN_SUBAGENT_EXEC.scope(
+                                true,
+                                crate::shell::TOOL_CANCEL_TOKEN
+                                    .scope(token, reg.execute(&prep.name, prep.args_val, &ctx)),
+                            ),
+                        ),
+                    )
+                    .await
+                {
                     Ok(res) => (res.output, res.is_error),
                     Err(e) => (format!("Error executing tool {}: {}", prep.name, e), true),
                 };
@@ -529,11 +652,25 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
         while let Some(res) = join_set.join_next().await {
             if cancel_token.is_cancelled() {
                 join_set.abort_all();
+                persist_history(&messages);
                 trace.record_step("Subagent execution cancelled during parallel tool execution");
                 return Err("Subagent task was cancelled".to_string());
             }
             if let Ok((idx, completed)) = res {
                 results[idx] = Some(completed);
+            }
+        }
+
+        // Guarantee every issued tool_call gets a matching tool_response even if a worker panicked.
+        for (idx, call_id, name) in expected_calls {
+            if results[idx].is_none() {
+                results[idx] = Some(CompletedSubagentCall {
+                    name: name.clone(),
+                    call_id,
+                    out_str: format!("Error executing tool {}: internal task panicked", name),
+                    is_err: true,
+                    duration_ms: 0,
+                });
             }
         }
 
@@ -550,9 +687,13 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
         }
     }
 
-    // (B) The model never yielded a tool-free turn within the budget. Force one final
-    // completion with NO tools available so it MUST synthesize a textual report from
-    // everything already gathered, instead of silently discarding the investigation.
+    // Fallback tool-less synthesis if the model ignored the final-turn prompt.
+    set_live_activity(task_id, Some(turns), "synthesizing final report…".to_string(), true);
+    if cancel_token.is_cancelled() {
+        persist_history(&messages);
+        trace.record_step("Subagent execution cancelled before forced synthesis");
+        return Err("Subagent task was cancelled".to_string());
+    }
     trace.record_step("Maximum tool turns reached; forcing final synthesis without tools");
     messages.push(build_forced_synthesis_prompt());
 
@@ -560,6 +701,11 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
         Ok(mut rx) => {
             let mut final_text = String::new();
             while let Some(evt) = rx.recv().await {
+                if cancel_token.is_cancelled() {
+                    persist_history(&messages);
+                    trace.record_step("Subagent execution cancelled during forced synthesis");
+                    return Err("Subagent task was cancelled".to_string());
+                }
                 match evt {
                     StreamEvent::ContentDelta(delta) => final_text.push_str(&delta),
                     StreamEvent::Error(err) => {
@@ -571,6 +717,8 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
             }
             let final_text = final_text.trim();
             if !final_text.is_empty() {
+                messages.push(Message::assistant(final_text.to_string(), None));
+                persist_history(&messages);
                 trace.record_step("Forced final synthesis produced a report after exhausting the tool-turn budget");
                 return Ok(final_text.to_string());
             }
@@ -582,6 +730,7 @@ pub(super) async fn run_subagent_llm_loop_with<C: SubagentChatBackend>(
 
     // (C) Last-resort fallback that preserves whatever the model had gathered instead of
     // returning a generic string and losing the whole investigation.
+    persist_history(&messages);
     trace.record_step("Turn limit reached; returning archived context (last assistant text or generic notice)");
     Ok(resolve_exhausted_budget(&last_assistant_text))
 }
@@ -618,29 +767,17 @@ pub(super) fn resolve_exhausted_budget(last_assistant_text: &str) -> String {
     }
 }
 
-/// Default tool-turn budget per subagent role. Roles with broad, open-ended mandates (scout,
-/// researcher) need far more turns than narrowly scoped ones (tester), which previously all
-/// shared a single hard-coded budget of 12 and starved the exploratory roles.
-pub(super) fn default_max_turns_for_role(role: SubagentRole) -> usize {
-    match role {
-        SubagentRole::Tester => 10,
-        SubagentRole::Worker => 16,
-        SubagentRole::Researcher => 20,
-        SubagentRole::Scout => 24,
-    }
-}
+pub(super) const DEFAULT_SUBAGENT_MAX_TURNS: usize = 20;
 
-/// Parses the optional `COREX_SUBAGENT_MAX_TURNS` override. Returns `None` for absent, empty,
-/// non-numeric, or non-positive values so callers fall back to the role default.
 pub(super) fn parse_turn_override(raw: Option<&str>) -> Option<usize> {
     raw.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0)
 }
 
-/// Effective tool-turn budget: the role default, overridable globally via the
-/// `COREX_SUBAGENT_MAX_TURNS` environment variable (must parse to a positive integer).
-pub(super) fn max_turns_for_role(role: SubagentRole) -> usize {
+pub(super) fn effective_max_turns(configured: Option<usize>) -> usize {
     let raw = std::env::var("COREX_SUBAGENT_MAX_TURNS").ok();
-    parse_turn_override(raw.as_deref()).unwrap_or_else(|| default_max_turns_for_role(role))
+    parse_turn_override(raw.as_deref())
+        .or_else(|| configured.filter(|&n| n > 0))
+        .unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS)
 }
 
 /// Generic notice returned only when the subagent produced no usable text at all.
@@ -705,5 +842,79 @@ impl crate::types::Tool for TextOnlyReadFile {
             )));
         }
         crate::types::Tool::execute(&crate::fs_tools::ReadFileTool, args, context).await
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingThinkingBackend {
+        seen_turns: Arc<Mutex<Vec<Vec<Message>>>>,
+    }
+
+    #[async_trait]
+    impl SubagentChatBackend for RecordingThinkingBackend {
+        async fn stream_turn(
+            &self,
+            messages: Vec<Message>,
+            _tools: Option<Vec<ToolDefinition>>,
+            _cancel_token: tokio_util::sync::CancellationToken,
+        ) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>, String> {
+            let call_num = {
+                let mut g = self.seen_turns.lock().unwrap();
+                g.push(messages);
+                g.len()
+            };
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            if call_num == 1 {
+                let _ = tx.send(StreamEvent::ReasoningDelta("step-1 chain of thought".into())).await;
+                let _ = tx
+                    .send(StreamEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("call_1".into()),
+                        name: Some("list_directory".into()),
+                        arguments: Some("{}".into()),
+                        extra_content: None,
+                    })
+                    .await;
+                let _ = tx.send(StreamEvent::Completed { finish_reason: Some("tool_calls".into()) }).await;
+            } else {
+                let _ = tx.send(StreamEvent::ReasoningDelta("step-2 synthesis".into())).await;
+                let _ = tx.send(StreamEvent::ContentDelta("All verified.".into())).await;
+                let _ = tx.send(StreamEvent::Completed { finish_reason: Some("stop".into()) }).await;
+            }
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_preserves_reasoning_content_across_tool_turns() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let backend = RecordingThinkingBackend { seen_turns: seen.clone() };
+        let ws = std::env::temp_dir();
+        let mut trace = ForensicTrace::new("test-task-cot", "Inspector", "inspect directory", &ws);
+        let res = run_subagent_llm_loop_with(
+            "test-task-cot",
+            "Inspector",
+            "inspect directory",
+            &ws,
+            &[],
+            &[],
+            &backend,
+            &mut trace,
+        )
+        .await
+        .expect("subagent ok");
+        assert_eq!(res, "All verified.");
+
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        let turn2_assistant = captured[1]
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant turn recorded");
+        assert_eq!(turn2_assistant.reasoning_content.as_deref(), Some("step-1 chain of thought"));
     }
 }

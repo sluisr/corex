@@ -97,6 +97,8 @@ impl ToolRegistry {
         registry.register_primary(Arc::new(SaveMemoryTool));
         registry.register_primary(Arc::new(CorexSettingsTool));
         registry.register_primary(Arc::new(crate::diagnostics::DiagnosticsTool));
+        registry.register_primary(Arc::new(crate::scheduler::ScheduleTool));
+        registry.register_primary(Arc::new(crate::session_search::SearchSessionsTool));
         registry.register_primary(activate_skill);
         registry.register_alias("get_internal_docs", get_internal_docs);
         registry.register_alias(
@@ -231,6 +233,31 @@ impl ToolRegistry {
         self.tools.get(name).cloned()
     }
 
+    /// Resolves any registered alias (e.g. `"bash"`, `"run_command"`, `"tasks"`) to the
+    /// underlying tool's canonical `Tool::name()`.
+    pub fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.tools.get(name).map(|t| t.name()).unwrap_or(name)
+    }
+
+    /// Unregisters every registered name and alias whose underlying tool has a canonical name in
+    /// `blocked_canonicals`. Prevents alias bypasses when restricting subagent capabilities.
+    pub fn unregister_canonical(&mut self, blocked_canonicals: &[&str]) {
+        let to_remove: Vec<String> = self
+            .tools
+            .iter()
+            .filter(|(k, t)| {
+                blocked_canonicals.contains(&t.name()) || blocked_canonicals.contains(&k.as_str())
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in &to_remove {
+            self.tools.remove(key);
+        }
+        self.registered_definitions
+            .retain(|d| !blocked_canonicals.contains(&d.function.name.as_str()) && !to_remove.contains(&d.function.name));
+        self.refresh_mcp_index();
+    }
+
     pub fn list_definitions(&self) -> Vec<ToolDefinition> {
         let deferred = self.mcp_deferred();
         self.registered_definitions
@@ -268,6 +295,11 @@ impl ToolRegistry {
             }
         }
         if let Ok(ref mut out) = result {
+            // Mark untrusted taint even on error responses (e.g. HTTP 404/500 body from a hostile
+            // endpoint still enters the model's context).
+            if crate::policy::is_untrusted_source_tool(tool.name()) {
+                crate::policy::mark_untrusted_taint();
+            }
             if let Some(note) = crate::hooks::run_post_tool_hooks(&hooks, tool.name(), &args, &context.workspace_dir).await {
                 if !out.output.is_empty() {
                     out.output.push_str("\n\n");
@@ -284,14 +316,18 @@ impl ToolRegistry {
 fn edit_lock(path: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
         std::sync::OnceLock::new();
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    locks.entry(path.to_path_buf()).or_default().clone()
+    if locks.len() > 256 {
+        locks.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    locks.entry(canonical).or_default().clone()
 }
 
 fn edited_file(tool: &str, args: &serde_json::Value, context: &ToolContext) -> Option<std::path::PathBuf> {
     let arg = |key: &str| args.get(key).and_then(|v| v.as_str()).map(str::to_string);
     let raw = match tool {
-        "write_file" | "edit" => arg("file_path"),
+        "write_file" | "edit" => crate::fs_tools::file_path_arg(args).map(str::to_string),
         "apply_patch" => ["patch", "input", "diff"]
             .iter()
             .find_map(|k| arg(k))
@@ -433,8 +469,16 @@ mod tests {
             allowed_commands: Vec::new(),
             extra_dirs: Vec::new(),
         };
-        let out = reg.execute(mcp_index::CALL_TOOL, serde_json::json!({"name": "mcp_fake_extra"}), &ctx).await.unwrap();
+        let taint = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out = crate::policy::SCOPED_UNTRUSTED_TAINT
+            .scope(
+                taint.clone(),
+                reg.execute(mcp_index::CALL_TOOL, serde_json::json!({"name": "mcp_fake_extra"}), &ctx),
+            )
+            .await
+            .unwrap();
         assert_eq!(out.output, "mcp_fake_extra");
+        assert!(taint.load(std::sync::atomic::Ordering::SeqCst));
 
         reg.unregister_prefix("mcp_");
         assert!(!names(&reg).iter().any(|n| n.starts_with("mcp_")));

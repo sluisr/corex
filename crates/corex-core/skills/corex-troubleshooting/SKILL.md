@@ -132,7 +132,7 @@ cat ~/.corex/logs/corex-forensic-$(date +%Y-%m-%d).log | tail -100
 
 ## Context Too Long / Auto-Compact Triggered
 
-Corex auto-compacts at **80% of the model's context window** by default (800,000 tokens for DeepSeek and Gemini, 160,000 for Claude, 102,400 for 128k models). You'll see a `[INFO]` notice. This is normal behavior.
+Corex auto-compacts at **80% of the model's context window** by default, capped at **160,000 tokens** on DeepSeek (800,000 for Gemini 1M, 160,000 for Claude, 102,400 for 128k models). You'll see a `[compact]` / `[INFO]` notice. This is normal behavior.
 
 To change the limits:
 ```json

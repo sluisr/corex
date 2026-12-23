@@ -94,6 +94,7 @@ pub struct PtyReconnect {
     pub attempt: usize,
     pub next_try: std::time::Instant,
     pub candidate: Option<(crate::fleet_pty::FleetPtySession, std::time::Instant)>,
+    pub spawning: Option<std::sync::mpsc::Receiver<anyhow::Result<crate::fleet_pty::FleetPtySession>>>,
 }
 
 pub struct FleetDialogState {
@@ -659,23 +660,24 @@ fn render_server_selector(
     frame.render_widget(Paragraph::new(action_line), v[5]);
     frame.render_widget(rule(area.width, theme), v[6]);
 
-    let key_style = Style::default().fg(theme.gray).add_modifier(Modifier::BOLD);
     let source = format!("source: {}", state.source_filter.label());
-    let mut pairs: Vec<(&str, &str)> = if focused {
-        vec![("↑↓ 1-9", "select"), ("enter", "connect"), ("ctrl+s", &source), ("f6", "chat")]
-    } else {
-        vec![("f6", "servers"), ("f7", "hide"), ("/fleet off", "exit")]
-    };
-    if focused && !state.search_query.is_empty() {
-        pairs.push(("esc", "clear filter"));
-    }
     let mut footer_spans = vec![Span::raw(" ")];
-    for (i, (key, label)) in pairs.iter().enumerate() {
-        if i > 0 {
+    if focused {
+        footer_spans.extend(crate::overlay::key_hints(&[("↑↓ 1-9", "select"), ("enter", "connect")], theme));
+        footer_spans.push(Span::styled(" · ", dim));
+        footer_spans.push(Span::styled("ctrl+s ", Style::default().fg(theme.text_strong)));
+        footer_spans.push(Span::styled(source, dim));
+        footer_spans.push(Span::styled(" · ", dim));
+        footer_spans.extend(crate::overlay::key_hints(&[("f6", "chat")], theme));
+        if !state.search_query.is_empty() {
             footer_spans.push(Span::styled(" · ", dim));
+            footer_spans.extend(crate::overlay::key_hints(&[("esc", "clear filter")], theme));
         }
-        footer_spans.push(Span::styled(*key, key_style));
-        footer_spans.push(Span::styled(format!(" {label}"), dim));
+    } else {
+        footer_spans.extend(crate::overlay::key_hints(
+            &[("f6", "servers"), ("f7", "hide"), ("/fleet off", "exit")],
+            theme,
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(footer_spans)), v[7]);
 }
@@ -1196,52 +1198,47 @@ fn approval_height(state: &FleetDialogState, area: Rect) -> u16 {
 
 fn render_approval(frame: &mut Frame, area: Rect, state: &FleetDialogState, theme: &Theme) {
     let Some(p) = state.pending_approval.as_ref() else { return };
+    let title_color = if p.sudo { theme.error } else { theme.text_strong };
     let block = Block::default()
         .borders(Borders::TOP)
         .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(theme.accent_yellow))
+        .border_style(Style::default().fg(theme.border_dim))
         .title(Span::styled(
-            format!(" Corex wants to run on {}{} ", p.node_id, if p.sudo { " (sudo)" } else { "" }),
-            Style::default().fg(theme.accent_yellow).add_modifier(Modifier::BOLD),
+            format!(" Run on {}{} ", p.node_id, if p.sudo { " · sudo" } else { "" }),
+            Style::default().fg(title_color).add_modifier(Modifier::BOLD),
         ));
 
-    let key = |k: &str, d: &str, c: Color| vec![
-        Span::styled(format!(" {} ", k), Style::default().fg(c).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{}  ", d), Style::default().fg(theme.gray)),
-    ];
+    let hints = |pairs: &[(&'static str, &'static str)]| -> Line<'static> {
+        let mut s = vec![Span::raw(" ")];
+        s.extend(crate::overlay::key_hints(pairs, theme));
+        Line::from(s)
+    };
+
     let mut lines = Vec::new();
     if p.edit_mode {
         lines.push(Line::from(vec![
             Span::styled(" $ ", Style::default().fg(theme.accent_yellow).add_modifier(Modifier::BOLD)),
-            Span::styled(p.edited_command.clone(), Style::default().fg(theme.foreground)),
-            Span::styled(crate::cursor::block(), Style::default().fg(theme.accent_yellow)),
+            Span::styled(p.edited_command.clone(), Style::default().fg(theme.text_strong)),
+            Span::styled(crate::cursor::block(), Style::default().fg(theme.accent_blue)),
         ]));
-        let mut l = key("Enter", "run edited", theme.accent_green);
-        l.extend(key("Esc", "cancel", theme.gray));
-        lines.push(Line::from(l));
+        lines.push(hints(&[("Enter", "run edited"), ("Esc", "cancel")]));
     } else if p.instructions_mode {
         lines.push(Line::from(vec![
-            Span::styled(" instruct › ", Style::default().fg(theme.accent_cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(" › ", Style::default().fg(theme.accent_blue).add_modifier(Modifier::BOLD)),
             Span::styled(p.instructions_text.clone(), Style::default().fg(theme.foreground)),
-            Span::styled(crate::cursor::block(), Style::default().fg(theme.accent_cyan)),
+            Span::styled(crate::cursor::block(), Style::default().fg(theme.accent_blue)),
         ]));
-        let mut l = key("Enter", "send", theme.accent_green);
-        l.extend(key("Esc", "cancel", theme.gray));
-        lines.push(Line::from(l));
+        lines.push(hints(&[("Enter", "send"), ("Esc", "cancel")]));
     } else {
         let room = (area.width as usize).saturating_sub(APPROVAL_PREFIX).max(1);
         for (idx, row) in crate::sudo_dialog::wrap_command(&p.command, room).into_iter().enumerate() {
             let lead = if idx == 0 { " $ " } else { "   " };
             lines.push(Line::from(vec![
                 Span::styled(lead, Style::default().fg(theme.accent_yellow).add_modifier(Modifier::BOLD)),
-                Span::styled(row, Style::default().fg(theme.foreground).add_modifier(Modifier::BOLD)),
+                Span::styled(row, Style::default().fg(theme.text_strong)),
             ]));
         }
-        let mut l = key("y", "allow", theme.accent_green);
-        l.extend(key("e", "edit", theme.accent_yellow));
-        l.extend(key("w", "instruct", theme.accent_cyan));
-        l.extend(key("n", "deny", theme.accent_red));
-        lines.push(Line::from(l));
+        lines.push(hints(&[("y", "allow"), ("e", "edit"), ("w", "instruct"), ("n", "deny")]));
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -1263,8 +1260,6 @@ fn render_prompt(frame: &mut Frame, area: Rect, state: &FleetDialogState, theme:
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &FleetDialogState, theme: &Theme) {
-    let dim = Style::default().fg(theme.dark_gray);
-    let key_style = Style::default().fg(theme.gray).add_modifier(Modifier::BOLD);
     let mut spans = vec![Span::raw(" ")];
 
     let scroll_offset = state.pty_session.as_ref().map(|p| p.scrollback()).unwrap_or(state.terminal_scroll);
@@ -1277,18 +1272,12 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &FleetDialogState, theme:
         ));
     }
 
-    let pairs: &[(&str, &str)] = match (state.command_mode, state.pty_session.is_some()) {
+    let pairs: &[(&'static str, &'static str)] = match (state.command_mode, state.pty_session.is_some()) {
         (true, true) => &[("f6", "chat"), ("alt+1-9", "vps"), ("exit", "disconnect")],
         (true, false) => &[("f6", "chat"), ("alt+1-9", "vps"), ("esc", "servers"), ("pgup/dn", "scroll")],
         (false, _) => &[("f6", "terminal"), ("f7", "hide"), ("alt+1-9", "vps"), ("/fleet off", "exit")],
     };
-    for (i, (key, label)) in pairs.iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled(" · ", dim));
-        }
-        spans.push(Span::styled(*key, key_style));
-        spans.push(Span::styled(format!(" {label}"), dim));
-    }
+    spans.extend(crate::overlay::key_hints(pairs, theme));
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }

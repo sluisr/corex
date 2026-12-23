@@ -352,7 +352,14 @@ impl Tool for FleetRunCommandTool {
 
         let may_repeat = assess_command_risk(command, &config.safe_commands, &config.dangerous_commands) == CommandRiskLevel::Safe;
         let record = session
-            .execute_command(command, crate::session::CommandInitiator::AI, sudo, config.timeout_secs, may_repeat)
+            .execute_command_with_sudo_password(
+                command,
+                crate::session::CommandInitiator::AI,
+                sudo,
+                config.timeout_secs,
+                may_repeat,
+                context.sudo_password.as_deref(),
+            )
             .await?;
         crate::session::global_session_manager()
             .update_session_after_command(&node.id, node, record.cwd_after.clone(), record.clone())

@@ -204,7 +204,7 @@ use corex_core::types::ToolCall;
     }
 
     #[tokio::test]
-    async fn test_a_selection_fills_primary_and_only_ctrl_c_replaces_the_clipboard() {
+    async fn test_a_selection_fills_primary_and_clipboard_and_ctrl_c_clears_it() {
         let client = LlmClient::new(corex_core::config::Config::default());
         let mut app = App::new(client, PathBuf::from("/tmp"), false);
         app.last_chat_rect = Some(Rect::new(0, 0, 80, 10));
@@ -219,13 +219,37 @@ use corex_core::types::ToolCall;
         app.handle_mouse(MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: 7, row: 0, modifiers: KeyModifiers::NONE });
 
         assert_eq!(crate::clipboard::TEST_PRIMARY.with(|c| c.borrow().clone()).as_deref(), Some("/home/me"));
-        assert!(crate::clipboard::TEST_CLIPBOARD.with(|c| c.borrow().is_none()));
+        assert_eq!(crate::clipboard::TEST_CLIPBOARD.with(|c| c.borrow().clone()).as_deref(), Some("/home/me"));
         assert!(app.selection.is_some());
 
         assert!(app.copy_selection());
         assert_eq!(crate::clipboard::TEST_CLIPBOARD.with(|c| c.borrow().clone()).as_deref(), Some("/home/me"));
         assert!(app.selection.is_none());
         assert!(!app.copy_selection(), "without a selection Ctrl+C keeps cancelling");
+    }
+
+    #[tokio::test]
+    async fn test_code_rail_stripped_when_selection_starts_inside_rail_margin() {
+        let client = LlmClient::new(corex_core::config::Config::default());
+        let mut app = App::new(client, PathBuf::from("/tmp"), false);
+        app.selection_lines.tail = vec![
+            format!("{}let x = 1;", crate::markdown::CODE_RAIL),
+            format!("{}+ 2;", crate::markdown::CODE_RAIL_WRAPPED),
+        ];
+
+        for start_col in 0..=3 {
+            app.selection = Some(Selection { anchor: (0, start_col), cursor: (1, 10) });
+            assert_eq!(app.selection_text(), "let x = 1;+ 2;", "start_col={start_col}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_resize_clears_active_selection() {
+        let client = LlmClient::new(corex_core::config::Config::default());
+        let mut app = App::new(client, PathBuf::from("/tmp"), false);
+        app.selection = Some(Selection { anchor: (0, 2), cursor: (0, 10) });
+        app.handle_resize(100, 40);
+        assert!(app.selection.is_none());
     }
 
     #[tokio::test]
@@ -1043,7 +1067,7 @@ use corex_core::types::ToolCall;
         assert!(!collapsed.contains('\n') && collapsed.contains("cd web …"), "{collapsed:?}");
         let groups = split_spans_at_newlines(format_tool_call_spans("run_shell_command", &script, &theme, true));
         let rows: Vec<String> = groups.into_iter().map(text).collect();
-        assert_eq!(rows, ["$ cd web", "  npm run build "], "each line on its own row, aligned under the command");
+        assert_eq!(rows, ["$ cd web", "  npm run build"], "each line on its own row, aligned under the command");
     }
 
     #[test]
@@ -1053,8 +1077,15 @@ use corex_core::types::ToolCall;
         let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(!joined.contains('⚡'), "Must not contain lightning bolt emoji: {}", joined);
         assert!(!joined.contains('›'), "Must not contain chevron: {}", joined);
-        assert_eq!(joined, "$ cargo build ");
-        assert!(spans.iter().all(|s| s.style.bg == Some(theme.code_bg)), "the command sits on a shaded chip");
+        assert_eq!(joined, "$ cargo build");
+        assert!(
+            spans.iter().all(|s| s.style.bg.is_none() || s.style.bg == Some(Color::Reset)),
+            "commands render with clean frameless typography (no broken background chips)"
+        );
+
+        let fleet_spans = format_tool_call_spans("fleet_run_command", r#"{"node_id":"vps1","command":"uptime"}"#, &theme, false);
+        let fleet_joined: String = fleet_spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(fleet_joined, "@vps1 $ uptime");
 
         let search_spans = format_tool_call_spans("web_search", r#"{"query":"sluisr sluisr.com Linux"}"#, &theme, false);
         let search_joined: String = search_spans.iter().map(|s| s.content.as_ref()).collect();
@@ -2216,7 +2247,7 @@ async fn test_rewind_reverts_files_and_returns_the_prompt() {
         app.session.add_message(Message::assistant_with_tools(
             None,
             None,
-            vec![ToolCall::new("call_w", "write", r#"{"file_path":"tests/harness_probe_tmp.rs"}"#)],
+            vec![ToolCall::new("call_w", "write_file", r#"{"file_path":"tests/harness_probe_tmp.rs"}"#)],
         ));
 
         // The call is drawn and cached before its output exists.
@@ -2231,8 +2262,8 @@ async fn test_rewind_reverts_files_and_returns_the_prompt() {
         ));
 
         let drawn = tall_screen(&mut app);
-        assert_eq!(drawn.matches("Successfully created").count(), 1, "the output is drawn once: {drawn}");
-        assert_eq!(drawn.matches("harness_probe_tmp.rs").count(), 2, "header + one output: {drawn}");
+        assert_eq!(drawn.matches("new · 201 lines · 7.2 KB").count(), 1, "the output is drawn once: {drawn}");
+        assert_eq!(drawn.matches("harness_probe_tmp.rs").count(), 1, "the result rides on the call row: {drawn}");
     }
 
     #[tokio::test]
@@ -2334,6 +2365,7 @@ async fn test_rewind_reverts_files_and_returns_the_prompt() {
         crate::test_support::isolate_home();
         let mut app = App::new(LlmClient::new(corex_core::config::Config::default()), PathBuf::from("/tmp"), false);
         app.auth_dialog.close();
+        app.logs_expanded = true;
         let args = serde_json::json!({ "command": "ls \x1b]0;rm -rf ~\x07" }).to_string();
         app.session.add_message(Message::assistant_with_tools(None, None, vec![ToolCall::new("c1", "run_shell_command", args)]));
         app.session.add_message(Message::tool_response("c1", "\x1b[32mgreen\x1b[0m\n\tindented"));
@@ -2533,4 +2565,211 @@ mod smooth_scroll {
 
         assert_eq!(top_to_bottom.as_deref(), Some("first line of output\nsecond line of output\nthird l"));
         assert_eq!(top_to_bottom, bottom_to_top);
+    }
+
+    #[tokio::test]
+    async fn fast_drag_without_intermediate_drag_event_still_copies_both_directions() {
+        let mut app = idle_app().await;
+        app.last_chat_rect = Some(Rect::new(0, 0, 80, 10));
+        app.selection_lines.tail = vec![
+            "alpha line".to_string(),
+            "beta line".to_string(),
+            "gamma line".to_string(),
+        ];
+        app.app_start_time = Instant::now() - Duration::from_secs(5);
+        app.inside_tmux = true;
+
+        // Top-to-bottom Down -> Up with no intermediate Drag event
+        crate::clipboard::TEST_CLIPBOARD.with(|c| *c.borrow_mut() = None);
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 0, row: 0, modifiers: KeyModifiers::NONE });
+        app.mouse_down_time = Some(Instant::now() - Duration::from_millis(200));
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: 4, row: 2, modifiers: KeyModifiers::NONE });
+        let down_up = crate::clipboard::TEST_CLIPBOARD.with(|c| c.borrow().clone());
+
+        // Bottom-to-top Down -> Up with no intermediate Drag event
+        crate::clipboard::TEST_CLIPBOARD.with(|c| *c.borrow_mut() = None);
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 4, row: 2, modifiers: KeyModifiers::NONE });
+        app.mouse_down_time = Some(Instant::now() - Duration::from_millis(200));
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: 0, row: 0, modifiers: KeyModifiers::NONE });
+        let up_down = crate::clipboard::TEST_CLIPBOARD.with(|c| c.borrow().clone());
+
+        assert_eq!(down_up.as_deref(), Some("alpha line\nbeta line\ngamma"));
+        assert_eq!(down_up, up_down);
+    }
+
+    #[tokio::test]
+    async fn tmux_focus_loss_mid_drag_commits_selection_instead_of_dropping_it() {
+        let mut app = idle_app().await;
+        app.last_chat_rect = Some(Rect::new(0, 0, 80, 10));
+        app.selection_lines.tail = vec![
+            "line one".to_string(),
+            "line two".to_string(),
+        ];
+        app.inside_tmux = true;
+        crate::clipboard::TEST_CLIPBOARD.with(|c| *c.borrow_mut() = None);
+
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 0, row: 0, modifiers: KeyModifiers::NONE });
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Drag(MouseButton::Left), column: 7, row: 1, modifiers: KeyModifiers::NONE });
+        // Pointer released on tmux status bar -> pane sees FocusLost instead of MouseUp
+        app.on_focus_lost();
+
+        assert_eq!(
+            crate::clipboard::TEST_CLIPBOARD.with(|c| c.borrow().clone()).as_deref(),
+            Some("line one\nline two")
+        );
+        assert!(app.selection.is_none());
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_promotes_native_terminal_primary_selection_once_and_requests_repaint() {
+        let mut app = idle_app().await;
+        app.mouse_capture = false;
+        crate::clipboard::TEST_PRIMARY.with(|c| *c.borrow_mut() = Some("native selection".to_string()));
+        crate::clipboard::TEST_CLIPBOARD.with(|c| *c.borrow_mut() = None);
+
+        assert!(app.promote_terminal_selection());
+        assert_eq!(
+            crate::clipboard::TEST_CLIPBOARD.with(|c| c.borrow().clone()).as_deref(),
+            Some("native selection")
+        );
+        assert!(app.pending_full_repaint);
+
+        // Without a new selection, a follow-up Ctrl+C falls through to the quit prompt.
+        assert!(!app.promote_terminal_selection());
+    }
+
+#[cfg(test)]
+mod ask_user_typing_perf {
+    use super::*;
+    use crate::app::render::render_ui;
+    use crate::user_dialog::UserQuestion;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::time::Instant;
+
+    fn long_session(app: &mut App, turns: usize) {
+        for i in 0..turns {
+            app.session.add_message(Message::user(format!("pregunta numero {i} sobre el sistema")));
+            let id = format!("c{i}");
+            let call = ToolCall::new(&id, "run_shell_command", &format!(r#"{{"command":"echo {i}"}}"#));
+            app.session.add_message(Message::assistant_with_tools(Some(format!("respuesta {i} con **markdown** y `codigo`")), None, vec![call]));
+            let out: Vec<String> = (0..12).map(|n| format!("salida {i}-{n}")).collect();
+            app.session.add_message(Message::tool_response(&id, out.join("\n")));
+        }
+    }
+
+    fn median_frame_us(app: &mut App, frames: usize, mut each: impl FnMut(&mut App, usize)) -> u128 {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut times = Vec::with_capacity(frames);
+        for i in 0..frames {
+            each(app, i);
+            let t = Instant::now();
+            terminal.draw(|f| render_ui(f, app)).unwrap();
+            times.push(t.elapsed().as_micros());
+        }
+        times.sort_unstable();
+        times[times.len() / 2]
+    }
+
+    #[tokio::test]
+    #[ignore = "manual profiling: cargo test -p corex-tui ask_user_typing_perf -- --ignored --nocapture"]
+    async fn typing_in_the_ask_user_custom_row_costs_the_same_as_the_composer() {
+        let mut app = App::new(LlmClient::new(corex_core::config::Config::default()), PathBuf::from("/tmp"), false);
+        app.auth_dialog.close();
+        long_session(&mut app, 150);
+
+        // Baseline: typing in the normal composer.
+        let composer = median_frame_us(&mut app, 60, |app, i| {
+            app.input_buffer.push(char::from(b'a' + (i % 26) as u8));
+            app.cursor_idx = app.input_buffer.len();
+        });
+        app.input_buffer.clear();
+        app.cursor_idx = 0;
+
+        // Same session with the ask_user dialog open, typing on its custom row.
+        let questions = vec![UserQuestion {
+            header: None,
+            question: "Que comando ejecuto?".into(),
+            options: vec!["cargo check".into(), "cargo test".into(), "git status".into()],
+            has_options: true,
+            allow_custom: true,
+        }];
+        app.user_dialog.open(questions, Vec::new(), "ask1".into());
+        app.user_dialog.selected[0] = 3;
+        let dialog = median_frame_us(&mut app, 60, |app, i| {
+            app.user_dialog.text_input[0].push(char::from(b'a' + (i % 26) as u8));
+        });
+
+        println!("median frame: composer = {composer} us, ask_user dialog = {dialog} us");
+        assert!(dialog < composer * 3 + 2_000, "ask_user typing is {dialog} us vs composer {composer} us");
+    }
+}
+
+    #[tokio::test]
+    async fn approval_docks_in_composer_and_read_summaries_expand_on_click() {
+        let mut app = idle_app().await;
+        app.auth_dialog.close();
+
+        // 1. Multi-line numbered read_file collapses into a quiet 1-line summary, clickable to expand.
+        app.session.add_message(Message::user("inspect files".to_string()));
+        let read_call = ToolCall::new("r1", "read_file", r#"{"file_path":"src/lib.rs"}"#);
+        app.session.add_message(Message::assistant_with_tools(None, None, vec![read_call]));
+        let numbered: String = (1..=25).map(|n| format!("{n:4} | let x{n} = {n};\n")).collect();
+        app.session.add_message(Message::tool_response("r1", numbered));
+
+        let collapsed = tall_screen(&mut app);
+        assert!(collapsed.contains("read src/lib.rs  ✓ 25 lines"), "{collapsed}");
+        assert!(!collapsed.contains("let x25"), "collapsed read hides file body dump: {collapsed}");
+
+        let line_idx = (0..app.selection_lines.len())
+            .find(|&i| app.selection_lines.get(i).is_some_and(|l| l.contains("✓ 25 lines")))
+            .expect("summary line");
+        assert!(app.toggle_log_at(line_idx), "clicking quiet summary expands that read");
+        let expanded = tall_screen(&mut app);
+        assert!(expanded.contains("let x25 = 25;"), "{expanded}");
+
+        // 2. Pending confirmation docks cleanly in the composer slot without a duplicate dead prompt.
+        let gated = ToolCall::new("g1", "run_shell_command", r#"{"command":"cargo clean && cargo check"}"#);
+        app.pending_confirmation = Some(crate::app::state::PendingToolBatch {
+            total_count: 1,
+            calls: vec![gated],
+            current_idx: 1,
+            diff_preview: Some("cargo clean && cargo check".to_string()),
+            selected_option: 0,
+            diff_expanded: false,
+            input_mode: false,
+            feedback_text: String::new(),
+        });
+        app.scroll_to_bottom();
+        let rows = screen_rows(&mut app, 110, 35);
+        let all = rows.join("\n");
+        assert!(all.contains("  $ cargo clean && cargo check"), "{all}");
+        assert!(all.contains("Allow shell command?"), "{all}");
+        assert!(!all.contains("(Press 1-5"), "no redundant dead composer prompt: {all}");
+    }
+
+    #[test]
+    fn background_input_and_schedule_notices_format_cleanly() {
+        let theme = Theme::default();
+        let waiting = format_system_message(
+            "TASK_WAITING_INPUT|4242|12s|quiet\nTask output stabilized and appears to be waiting for stdin input.\nUse 'manage_task' (action: 'send_input' | 'status' | 'kill') to respond.\n\nEnter passphrase:",
+            &theme,
+            90,
+            false,
+        );
+        let waiting_txt = plain(&waiting).join("\n");
+        assert!(waiting_txt.contains("[bg:4242] waiting for input (12s)"), "{waiting_txt}");
+        assert!(waiting_txt.contains("│ Enter passphrase:"), "{waiting_txt}");
+        assert!(!waiting_txt.contains("TASK_WAITING_INPUT|"), "{waiting_txt}");
+
+        let sched = format_system_message(
+            "SCHEDULE_FIRED|s1|TIMER|1|in 5m\nCheck deployment health",
+            &theme,
+            90,
+            false,
+        );
+        let sched_txt = plain(&sched).join("\n");
+        assert!(sched_txt.contains("[timer:s1] triggered · in 5m"), "{sched_txt}");
+        assert!(sched_txt.contains("Check deployment health"), "{sched_txt}");
+        assert!(!sched_txt.contains("SCHEDULE_FIRED|"), "{sched_txt}");
     }

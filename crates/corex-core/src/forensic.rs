@@ -47,14 +47,12 @@ pub struct ForensicLogger {
 
 const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
 
-/// True when `COREX_FORENSIC_LOG` is `0`, `false` or `off`: nothing is written to `~/.corex/logs`.
-fn disabled_by_env() -> bool {
+fn enabled_by_env() -> bool {
     std::env::var("COREX_FORENSIC_LOG")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
 }
 
 impl ForensicLogger {
-    /// Initializes the global session logger under `~/.corex/logs/corex-forensic-YYYY-MM-DD.log`.
     pub fn init(workspace_dir: Option<&Path>) -> PathBuf {
         let date_str = Local::now().format("%Y-%m-%d").to_string();
         let log_dir = if let Some(dirs) = BaseDirs::new() {
@@ -64,7 +62,7 @@ impl ForensicLogger {
         };
 
         let log_file_path = log_dir.join(format!("corex-forensic-{}.log", date_str));
-        if disabled_by_env() {
+        if !enabled_by_env() {
             ENABLED.store(false, Ordering::Relaxed);
             return log_file_path;
         }

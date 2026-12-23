@@ -49,6 +49,28 @@ pub fn format_ocr_result(name: &str, result: &serde_json::Value) -> String {
     out
 }
 
+async fn try_local_pdftotext(path: &Path) -> Option<String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new("pdftotext")
+            .arg("-layout")
+            .arg(path)
+            .arg("-")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
+    (non_ws >= 40).then_some(text)
+}
+
 fn http_error(status: reqwest::StatusCode, body: &str) -> String {
     match status.as_u16() {
         402 => "DeepSeek balance is insufficient. Run /balance to check your credits.".to_string(),
@@ -74,7 +96,7 @@ impl Tool for ReadDocumentTool {
     }
 
     fn needs_confirmation(&self, args: &serde_json::Value, context: &ToolContext) -> bool {
-        read_path_needs_confirmation(self.name(), args.get("file_path").and_then(|v| v.as_str()), context)
+        read_path_needs_confirmation(self.name(), crate::fs_tools::file_path_arg(args), context)
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -95,7 +117,7 @@ impl Tool for ReadDocumentTool {
     }
 
     async fn execute(&self, args: serde_json::Value, context: &ToolContext) -> Result<ToolOutput> {
-        let raw = match args.get("file_path").and_then(|v| v.as_str()) {
+        let raw = match crate::fs_tools::file_path_arg(&args) {
             Some(p) if !p.trim().is_empty() => p,
             _ => return Ok(ToolOutput::error("Missing 'file_path' argument.")),
         };
@@ -121,6 +143,28 @@ impl Tool for ReadDocumentTool {
                 format_size(meta.len())
             )));
         }
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("document").to_string();
+        let rich_layout = args.get("rich_layout").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        if !rich_layout
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        {
+            if let Some(local_text) = try_local_pdftotext(&path).await {
+                let page_count = local_text.matches('\u{0c}').count().max(1);
+                let cleaned = local_text.replace('\u{0c}', "\n--- page break ---\n");
+                return Ok(ToolOutput::success_with_summary(
+                    format!(
+                        "{file_name}: ~{page_count} page(s), text extracted locally via pdftotext (pass rich_layout=true to force DeepSeek OCR for tables/scans).\n\n{}",
+                        cleaned.trim()
+                    ),
+                    format!("Read {file_name} locally (~{page_count} pages)"),
+                ));
+            }
+        }
+
         let Some(api_key) = crate::web::resolve_api_key(context) else {
             return Ok(ToolOutput::error(
                 "DeepSeek OCR is a DeepSeek tool and only runs with the DeepSeek provider active, so it is not used with this model. Extract the text locally instead (e.g. `pdftotext file.pdf -` via run_shell_command), or switch to a model that reads documents natively.",
@@ -128,8 +172,7 @@ impl Tool for ReadDocumentTool {
         };
 
         let bytes = tokio::fs::read(&path).await?;
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("document").to_string();
-        let purpose = if args.get("rich_layout").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let purpose = if rich_layout {
             "rich_layout_recognition"
         } else {
             "text_recognition"
@@ -169,7 +212,11 @@ impl Tool for ReadDocumentTool {
         if let Some(message) = result["error"]["message"].as_str() {
             return Ok(ToolOutput::error(format!("DeepSeek OCR failed: {message}")));
         }
-        let pages = result["page_count"].as_u64().unwrap_or(0);
+        let pages = result["page_count"]
+            .as_u64()
+            .or_else(|| result["pages"].as_array().map(|p| p.len() as u64))
+            .unwrap_or(0);
+        corex_core::pricing::record_deepseek_ocr_pages(pages);
         Ok(ToolOutput::success_with_summary(
             format_ocr_result(&file_name, &result),
             format!("Read {file_name} ({pages} pages)"),

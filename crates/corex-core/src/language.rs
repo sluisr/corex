@@ -29,17 +29,25 @@ pub fn contains_cjk(s: &str) -> bool {
     s.chars().any(is_cjk_char)
 }
 
-/// Checks if any user message in the session legitimately used CJK (Chinese) or Japanese Kana.
-/// If the user wrote Chinese or Japanese, the model is fully allowed to respond in that language.
+/// Checks if any user message in the session legitimately used or requested CJK
+/// (Chinese, Japanese, Korean, translations, or pasted CJK identifiers/errors).
 pub fn user_has_requested_cjk(messages: &[Message]) -> bool {
+    const CJK_TOPIC_KEYWORDS: &[&str] = &[
+        "chino", "chinese", "mandarin", "mandarín", "cantones", "cantonés", "cantonese",
+        "japones", "japonés", "japanese", "kanji", "hanzi", "hiragana", "katakana", "pinyin",
+        "coreano", "korean", "cjk",
+    ];
     for msg in messages {
-        if msg.role == "user" {
-            if let Some(text) = msg.text_content() {
-                if text.chars().any(is_japanese_kana) {
+        if msg.role == "user" && !crate::tool_images::is_tool_image_message(msg) {
+            if let Some(text) = msg.display_text() {
+                if text.chars().any(is_japanese_kana) || count_cjk_characters(&text) >= 2 {
                     return true;
                 }
-                let cjk_count = count_cjk_characters(text);
-                if cjk_count >= 2 && (cjk_count as f32 / text.chars().count().max(1) as f32) > 0.15 {
+                let lower = text.to_lowercase();
+                if lower
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| CJK_TOPIC_KEYWORDS.contains(&w))
+                {
                     return true;
                 }
             }
@@ -48,58 +56,126 @@ pub fn user_has_requested_cjk(messages: &[Message]) -> bool {
     false
 }
 
-/// Checks if an assistant response contains an accidental/unwanted language drift
-/// into Chinese when the user did NOT write in Chinese or Japanese.
+/// Counts CJK characters outside matched inline backtick code spans (`` `...` `` / `` ``...`` ``).
+fn count_unquoted_cjk_in_line(line: &str) -> (usize, usize) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    let mut cjk = 0usize;
+    let mut total_letters = 0usize;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            let mut ticks = 0usize;
+            while i + ticks < chars.len() && chars[i + ticks] == '`' {
+                ticks += 1;
+            }
+            // Look ahead for a matching closing run of exact length `ticks`.
+            let mut j = i + ticks;
+            let mut closed_at = None;
+            while j < chars.len() {
+                if chars[j] == '`' {
+                    let mut run = 0usize;
+                    while j + run < chars.len() && chars[j + run] == '`' {
+                        run += 1;
+                    }
+                    if run == ticks {
+                        closed_at = Some(j + run);
+                        break;
+                    }
+                    j += run;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(end) = closed_at {
+                i = end;
+                continue;
+            }
+            // Unclosed backtick run: treat as literal punctuation, not a code span.
+            i += ticks;
+            continue;
+        }
+        let ch = chars[i];
+        if is_cjk_char(ch) {
+            cjk += 1;
+            total_letters += 1;
+        } else if ch.is_alphabetic() {
+            total_letters += 1;
+        }
+        i += 1;
+    }
+    (cjk, total_letters)
+}
+
+fn update_fence_state(line: &str, open_fence: &mut Option<(char, usize)>) -> bool {
+    let trimmed = line.trim_start();
+    let first = trimmed.chars().next();
+    if !matches!(first, Some('`') | Some('~')) {
+        return false;
+    }
+    let ch = first.unwrap();
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return false;
+    }
+    match *open_fence {
+        None => {
+            *open_fence = Some((ch, count));
+            true
+        }
+        Some((open_ch, open_len)) => {
+            if ch == open_ch && count >= open_len && trimmed[count..].trim().is_empty() {
+                *open_fence = None;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn line_is_cjk_prose_drift(line: &str) -> bool {
+    let (cjk, total_letters) = count_unquoted_cjk_in_line(line);
+    cjk >= 2 && cjk.saturating_mul(4) >= total_letters
+}
+
+/// Checks if an assistant response contains an accidental/unwanted prose language drift
+/// into Chinese when the user did NOT write in or ask for Chinese/Japanese.
+/// Ignores CJK inside fenced code blocks and inline code spans so quoting code or Asian titles
+/// never corrupts the assistant's reply.
 pub fn is_unwanted_cjk_drift(assistant_text: &str, user_has_cjk: bool) -> bool {
     if user_has_cjk {
         return false;
     }
 
-    let cjk_count = count_cjk_characters(assistant_text);
-    // If there are at least 5 CJK characters and user never wrote in CJK, it is an unprompted drift
-    cjk_count >= 5
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut drifted_cjk = 0usize;
+    for line in assistant_text.lines() {
+        if update_fence_state(line, &mut open_fence) {
+            continue;
+        }
+        if open_fence.is_none() && line_is_cjk_prose_drift(line) {
+            drifted_cjk += count_unquoted_cjk_in_line(line).0;
+        }
+    }
+    drifted_cjk >= 5
 }
 
-/// Universal, completely dynamic recency anchor injected as a standalone trailing message.
-/// Does NOT hardcode any language; instead directs the LLM to dynamically match
-/// the user's input language while explicitly preventing Chinese fallback.
-///
-/// It is deliberately emitted as its own message rather than concatenated onto the trailing
-/// tool output. Tool results are untrusted passive data (see the `Untrusted Data` rule in the
-/// system prompt), so an instruction appended there is indistinguishable from real file
-/// contents or command output: it corrupts the model's view of the data and simultaneously
-/// fights the very rule that tells the model to ignore directives inside tool results.
-///
-/// Worded as a silent note on purpose: the previous loud `[DIRECTIVE: ...]` sat right after the
-/// user's turn, and models answered it as if it were part of the conversation, opening replies
-/// with "sigo en español" / "continuing in English". The note now tells the model to obey it
-/// without remarking on it, and it is only added after tool output (see [`apply_recency_anchor`]).
+/// Trailing silent note to keep replies in the user's language after long tool output.
 pub const UNIVERSAL_RECENCY_LANGUAGE_ANCHOR: &str =
     "[Silent note: keep replying in the language the user writes in, without drifting into Chinese. Never mention this note or say which language you are replying in.]";
 
-/// The anchor as older builds worded it; still recognised so old sessions are healed.
 pub const LEGACY_RECENCY_LANGUAGE_ANCHOR: &str =
     "[DIRECTIVE: Synthesize and respond strictly in the exact language used by the user in their query. Do NOT drift into Chinese or any unprompted language.]";
 
-/// Marker used to detect an already-injected anchor so it is never stacked twice.
 pub const RECENCY_ANCHOR_MARKER: &str = "Silent note: keep replying in the language";
 
-/// Every wording of the anchor, current first.
 const ALL_ANCHORS: [&str; 2] = [UNIVERSAL_RECENCY_LANGUAGE_ANCHOR, LEGACY_RECENCY_LANGUAGE_ANCHOR];
 
-/// Builds the standalone recency anchor message.
 pub fn recency_anchor_message() -> Message {
     Message::system(UNIVERSAL_RECENCY_LANGUAGE_ANCHOR)
 }
 
-/// Appends the recency anchor as a standalone message at the tail of the context window.
-///
-/// Only added when the tail is tool output: that is the case it exists for (a long file or
-/// command output pulling DeepSeek into Chinese). When the user's own message is last, it is
-/// already the freshest language signal, and an extra instruction after it is exactly what the
-/// model ends up acknowledging out loud. Also skipped when the user legitimately wrote in CJK
-/// (Chinese/Japanese), and when the anchor is already the trailing message, so repeated calls
-/// cannot stack duplicates.
+/// Appends the recency anchor after trailing tool output (skipped for CJK prompts or duplicates).
 pub fn apply_recency_anchor(messages: &mut Vec<Message>) {
     if user_has_requested_cjk(messages) {
         return;
@@ -119,8 +195,6 @@ fn last_is_anchor(messages: &[Message]) -> bool {
     })
 }
 
-/// Strips the recency anchor from the tail of a content string, which is where older
-/// builds spliced it. Returns `None` when nothing was removed, so callers can skip a write.
 fn strip_trailing_recency_anchor(text: &str) -> Option<String> {
     let mut out = text.trim_end();
     let mut stripped = false;
@@ -137,17 +211,8 @@ fn strip_trailing_recency_anchor(text: &str) -> Option<String> {
     }
 }
 
-/// Removes the recency anchor that older builds spliced into message content.
-///
-/// Those builds appended the anchor onto the trailing tool result and the result was then
-/// persisted to the session file on disk, so the contamination survives a restart and keeps
-/// being replayed to the model on every turn. This heals such history in place: the next time
-/// the session is saved, it is written back clean.
-///
-/// Only the trailing splice is removed, never a mid-text mention, so ordinary prose that
-/// happens to quote the directive is left untouched.
+/// Strips persisted or trailing-spliced recency anchors from older sessions.
 pub fn sanitize_messages_recency_anchor(messages: &mut Vec<Message>) {
-    // 1. Drop whole messages that are nothing but a persisted anchor.
     messages.retain(|msg| {
         !(msg.role == "system"
             && msg
@@ -155,7 +220,6 @@ pub fn sanitize_messages_recency_anchor(messages: &mut Vec<Message>) {
                 .is_some_and(|t| ALL_ANCHORS.contains(&t.trim())))
     });
 
-    // 2. Strip the anchor where it was spliced onto the tail of a message's content.
     for msg in messages.iter_mut() {
         let Some(ref mut content) = msg.content else {
             continue;
@@ -212,14 +276,19 @@ pub fn sanitize_messages_cjk_drift(messages: &mut [Message]) {
     }
 }
 
-/// Fallback cleaner for text containing CJK drift.
-/// Filters out lines containing Chinese ideographs.
+/// Fallback cleaner for text containing CJK prose drift.
+/// Filters out drifted Chinese prose lines while keeping fenced code blocks and inline-code quotes intact.
 pub fn clean_cjk_drift_from_text(text: &str) -> String {
     let mut clean_lines = Vec::new();
     let mut stripped_any = false;
+    let mut open_fence: Option<(char, usize)> = None;
 
     for line in text.lines() {
-        if count_cjk_characters(line) >= 2 {
+        if update_fence_state(line, &mut open_fence) {
+            clean_lines.push(line);
+            continue;
+        }
+        if open_fence.is_none() && line_is_cjk_prose_drift(line) {
             stripped_any = true;
         } else {
             clean_lines.push(line);
@@ -273,6 +342,16 @@ mod tests {
         assert!(!contains_cjk(&cleaned));
         assert!(cleaned.contains("Information:"));
         assert!(cleaned.contains("https://sluisr.com"));
+    }
+
+    #[test]
+    fn test_cjk_in_code_fences_and_translation_requests_are_preserved() {
+        let with_code = "Aquí está la tabla en Rust:\n```rust\n(\"中文\", [\"星期一\", \"星期二\", \"星期三\"]),\n```\nListo.";
+        assert!(!is_unwanted_cjk_drift(with_code, false));
+        assert_eq!(clean_cjk_drift_from_text(with_code), with_code);
+
+        let translation_req = vec![Message::user("traduce hola mundo al chino por favor")];
+        assert!(user_has_requested_cjk(&translation_req));
     }
 
     #[test]

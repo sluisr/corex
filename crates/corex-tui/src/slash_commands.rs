@@ -38,7 +38,7 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
         name: "/chat",
         args: "list|save|resume|new",
         description: "Manage chat sessions",
-        aliases: &[],
+        aliases: &["/sessions"],
         group: SESSION,
         subcommands: &[
             sub("list", "", "List saved sessions for this project"),
@@ -151,6 +151,14 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     },
     // --- Context ---
     CommandItem {
+        name: "/btw",
+        args: "<question>|copy",
+        description: "Ask an ephemeral side question without polluting history or breaking KV cache",
+        aliases: &[],
+        group: CONTEXT,
+        subcommands: &[sub("copy", "", "Copy the last /btw answer to the clipboard")],
+    },
+    CommandItem {
         name: "/plan",
         args: "",
         description: "Toggle plan mode (read-only discovery)",
@@ -192,7 +200,7 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     },
     CommandItem {
         name: "/prefix",
-        args: "<text>",
+        args: "[text|clear]",
         description: "Force an exact response prefix",
         aliases: &[],
         group: CONTEXT,
@@ -253,15 +261,29 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     },
     CommandItem {
         name: "/tasks",
-        args: "[status|kill|send]",
+        args: "[list|status|kill|send]",
         description: "List and manage background tasks",
-        aliases: &[],
+        aliases: &["/background"],
         group: TOOLS,
         subcommands: &[
             sub("list", "", "Running background tasks"),
             sub("status", "<pid>", "Status and output of a task"),
             sub("kill", "<pid>", "Stop a task"),
             sub("send", "<pid> <input>", "Send input to a task"),
+        ],
+    },
+    CommandItem {
+        name: "/agents",
+        args: "[list|status|cancel|send|defs]",
+        description: "Inspect live subagents, steps, output and cancel or message them",
+        aliases: &["/agent", "/subagents"],
+        group: TOOLS,
+        subcommands: &[
+            sub("list", "", "List running and recent subagents"),
+            sub("status", "<id|#n>", "Inspect a subagent's live steps and output"),
+            CommandItem { aliases: &["kill", "stop"], ..sub("cancel", "<id|all>", "Cancel a running subagent or all active ones") },
+            CommandItem { aliases: &["msg"], ..sub("send", "<id> <message>", "Send an inbox message to a running subagent") },
+            sub("defs", "", "List custom defined agent templates"),
         ],
     },
     CommandItem {
@@ -293,22 +315,31 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
             sub("off", "", "Leave Fleet mode"),
         ],
     },
+    CommandItem {
+        name: "/sudo",
+        args: "[clear]",
+        description: "Manage cached sudo password for this session",
+        aliases: &[],
+        group: TOOLS,
+        subcommands: &[sub("clear", "", "Clear the cached sudo password from memory")],
+    },
     // --- App ---
     CommandItem {
         name: "/info",
         args: "",
         description: "Version, credits, links and session telemetry",
-        aliases: &[],
+        aliases: &["/credits", "/about"],
         group: APP,
         subcommands: &[],
     },
     CommandItem {
         name: "/update",
-        args: "[apply|force]",
+        args: "[check|apply|force]",
         description: "Check or apply in-place Corex updates",
         aliases: &[],
         group: APP,
         subcommands: &[
+            sub("check", "", "Check if a newer Corex release is available"),
             sub("apply", "", "Install the latest version"),
             sub("force", "", "Reinstall even if up to date"),
         ],
@@ -339,11 +370,17 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     },
     CommandItem {
         name: "/context-limit",
-        args: "[auto|128k|256k|512k]",
+        args: "[auto|128k|256k|512k|1m]",
         description: "Cap the context sent per request, below the model's window",
         aliases: &[],
         group: APP,
-        subcommands: &[sub("128k", "", "Cheap and fast; compacts at ~100k"), sub("256k", "", "Compacts at ~200k"), sub("512k", "", "Compacts at ~400k"), sub("auto", "", "The whole window the model allows")],
+        subcommands: &[
+            sub("128k", "", "Cheap and fast; compacts at ~100k"),
+            sub("256k", "", "Compacts at ~200k"),
+            sub("512k", "", "Compacts at ~400k"),
+            sub("1m", "", "Up to 1M tokens when supported by the model"),
+            sub("auto", "", "The whole window the model allows"),
+        ],
     },
     CommandItem {
         name: "/server-tools",
@@ -373,7 +410,7 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
         name: "/quit",
         args: "",
         description: "Exit the Corex session",
-        aliases: &[],
+        aliases: &["/exit"],
         group: APP,
         subcommands: &[],
     },
@@ -558,9 +595,7 @@ pub fn match_commands_with_custom(
             continue;
         }
         let stem = c.name.trim_start_matches('/').to_lowercase();
-        let rank = if query.is_empty() {
-            Some(0)
-        } else if stem.starts_with(&query) {
+        let rank = if query.is_empty() || stem.starts_with(&query) {
             Some(0)
         } else if stem.contains(&query) {
             Some(2)
@@ -631,7 +666,8 @@ pub fn render_command_popup_with_custom(
     let needle = if parent.is_some() { query.clone() } else { format!("/{}", query) };
 
     let inner_w = popup_width.saturating_sub(2) as usize;
-    let name_w = 11usize;
+    let longest_name = matching.iter().map(|c| c.name.len()).max().unwrap_or(10);
+    let name_w = (longest_name + 1).clamp(11, 16);
     let args_w = 20usize.min(inner_w / 3);
     // Two spaces between the argument hint and the description, one of air before the border.
     let desc_w = inner_w.saturating_sub(2 + name_w + args_w + 2 + 1);

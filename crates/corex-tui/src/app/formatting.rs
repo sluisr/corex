@@ -1,6 +1,6 @@
 //! Text, span, and tool formatting utilities for the TUI.
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use corex_core::types::ToolCall;
 use crate::theme::Theme;
@@ -149,6 +149,21 @@ pub fn extract_tool_allow_rules(call: &ToolCall) -> Vec<String> {
                 "edit_file".to_string(),
             ]
         }
+        "run_shell_command" | "execute_command" | "bash" => {
+            if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
+                if let Some(cmd) = args
+                    .get("command")
+                    .or_else(|| args.get("cmd"))
+                    .and_then(|v| v.as_str())
+                {
+                    let suggested = corex_tools::suggest_allow_always_patterns(cmd);
+                    if !suggested.is_empty() {
+                        return suggested;
+                    }
+                }
+            }
+            vec![call.function.name.clone()]
+        }
         _ => {
             let single = extract_tool_allow_rule(call);
             if single.is_empty() {
@@ -287,34 +302,109 @@ pub fn format_ask_user_summary(args: &serde_json::Value, max_chars: usize, full:
     Some(format!("{}{}", corex_core::truncate_ellipsis(first, budget), suffix))
 }
 
+/// Concise human-readable summary for `manage_subagents` / `subagent` calls.
+pub fn format_manage_subagents_summary(args: &serde_json::Value, full: bool) -> String {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list").trim();
+    match action {
+        "parallel" => {
+            let tasks = args.get("tasks").and_then(|v| v.as_array());
+            let count = tasks.map(|t| t.len()).unwrap_or(0);
+            let Some(items) = tasks.filter(|t| !t.is_empty()) else {
+                return "parallel".to_string();
+            };
+            if full {
+                let mut lines = vec![format!("parallel · {} tasks", count)];
+                for item in items {
+                    let role = item.get("role").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                    let prompt = item
+                        .get("prompt")
+                        .or_else(|| item.get("task"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let first_line = prompt.lines().next().unwrap_or(prompt).trim();
+                    let shown = if full { prompt.to_string() } else { corex_core::truncate_ellipsis(first_line, 64) };
+                    let label = match role {
+                        Some(r) if !shown.is_empty() => format!("  · {}: {}", r, shown),
+                        Some(r) => format!("  · {}", r),
+                        None => format!("  · {}", shown),
+                    };
+                    lines.push(label);
+                }
+                return lines.join("\n");
+            }
+            let previews: Vec<String> = items
+                .iter()
+                .take(2)
+                .filter_map(|item| {
+                    let label = item
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            item.get("prompt")
+                                .or_else(|| item.get("task"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })?;
+                    let first_line = label.lines().next().unwrap_or(label).trim();
+                    Some(corex_core::truncate_ellipsis(first_line, 24))
+                })
+                .collect();
+            if previews.is_empty() {
+                format!("parallel · {} tasks", count)
+            } else if items.len() > previews.len() {
+                format!("parallel · {} tasks ({}, +{})", count, previews.join(", "), items.len() - previews.len())
+            } else {
+                format!("parallel · {} tasks ({})", count, previews.join(", "))
+            }
+        }
+        "define" => {
+            let name = args.get("name").or_else(|| args.get("type_name")).and_then(|v| v.as_str()).unwrap_or("agent").trim();
+            let ro = args.get("read_only").and_then(|v| v.as_bool()).unwrap_or(true);
+            format!("define {} ({})", name, if ro { "read-only" } else { "writable" })
+        }
+        "send_message" => {
+            let id = args.get("task_id").or_else(|| args.get("recipient")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let msg = args.get("message").or_else(|| args.get("prompt")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let first = msg.lines().next().unwrap_or(msg).trim();
+            if id.is_empty() {
+                format!("msg \"{}\"", corex_core::truncate_ellipsis(first, 40))
+            } else if first.is_empty() {
+                format!("msg {}", id)
+            } else {
+                format!("msg {} · \"{}\"", id, corex_core::truncate_ellipsis(first, 36))
+            }
+        }
+        _ => {
+            let id = args.get("task_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            match id {
+                Some(t) => format!("{} {}", action, t),
+                None => action.to_string(),
+            }
+        }
+    }
+}
+
 pub fn format_tool_call_summary(name: &str, raw_args: &str) -> String {
     let args_val = serde_json::from_str::<serde_json::Value>(raw_args).ok();
     let name = corex_tools::grouped::canonical_name_raw(name, raw_args);
     match name.as_str() {
         "fleet_run_command" => {
-            let cmd = args_val.as_ref()
-                .and_then(|v| v.get("command").and_then(|c| c.as_str()))
-                .unwrap_or(raw_args)
-                .trim();
             let node = args_val.as_ref()
                 .and_then(|v| v.get("node_id").and_then(|n| n.as_str()))
-                .unwrap_or("");
+                .unwrap_or("")
+                .trim();
             if !node.is_empty() {
-                format!("[{}] $ {}", node, corex_core::truncate_ellipsis(cmd, 45))
+                format!("Running on {node}...")
             } else {
-                format!("$ {}", corex_core::truncate_ellipsis(cmd, 50))
+                "Running remote command...".to_string()
             }
         }
-        "run_shell_command" | "shell" | "run_command" => {
-            let cmd = args_val.as_ref()
-                .and_then(|v| v.get("command").and_then(|c| c.as_str()))
-                .unwrap_or(raw_args)
-                .trim();
-            if cmd.is_empty() {
-                "Running command...".to_string()
-            } else {
-                format!("Running command: {}", corex_core::truncate_ellipsis(cmd, 50))
-            }
+        "run_shell_command" | "shell" | "run_command" | "execute_command" | "bash" => {
+            "Running command...".to_string()
         }
         "read_file" => {
             let path = args_val.as_ref()
@@ -390,6 +480,66 @@ pub fn format_tool_call_summary(name: &str, raw_args: &str) -> String {
                 .unwrap_or_else(|| "question".to_string());
             format!("Asking user: {}", summary)
         }
+        "manage_subagents" | "subagent" => {
+            let summary = args_val
+                .as_ref()
+                .map(|v| format_manage_subagents_summary(v, false))
+                .unwrap_or_else(|| "subagents".to_string());
+            format!("Agents: {}", summary)
+        }
+        "delegate_subagent" => {
+            let role = args_val
+                .as_ref()
+                .and_then(|v| v.get("role").and_then(|r| r.as_str()))
+                .unwrap_or("worker");
+            format!("Running agent: {}", role)
+        }
+        "manage_task" | "tasks" => {
+            let action = args_val
+                .as_ref()
+                .and_then(|v| v.get("action").and_then(|a| a.as_str()))
+                .unwrap_or("list");
+            let tid = args_val
+                .as_ref()
+                .and_then(|v| {
+                    v.get("task_id")
+                        .or_else(|| v.get("pid"))
+                        .and_then(|p| p.as_u64().map(|n| n.to_string()).or_else(|| p.as_str().map(str::to_string)))
+                });
+            match tid {
+                Some(id) => format!("Task: {} {}", action, id),
+                None => format!("Task: {}", action),
+            }
+        }
+        "schedule" => {
+            let action = args_val
+                .as_ref()
+                .and_then(|v| v.get("action").and_then(|a| a.as_str()))
+                .unwrap_or("create");
+            let spec = args_val.as_ref().and_then(|v| {
+                v.get("cron_expression")
+                    .or_else(|| v.get("schedule_id"))
+                    .or_else(|| v.get("id"))
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+                    .or_else(|| v.get("duration_seconds").and_then(|d| d.as_u64()).map(|d| format!("in {d}s")))
+            });
+            match spec {
+                Some(s) => format!("Schedule: {} ({})", action, corex_core::truncate_ellipsis(&s, 32)),
+                None => format!("Schedule: {}", action),
+            }
+        }
+        "search_sessions" => {
+            let q = args_val
+                .as_ref()
+                .and_then(|v| v.get("query").and_then(|s| s.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match q {
+                Some(q) => format!("Searching sessions: \"{}\"", corex_core::truncate_ellipsis(q, 48)),
+                None => "Searching sessions...".to_string(),
+            }
+        }
         _ => format!("Executing: {}", name),
     }
 }
@@ -453,6 +603,9 @@ pub fn clean_tool_args(name: &str, raw_args: &str) -> String {
                         return format!("{}: {}", role, corex_core::truncate_ellipsis(first_line, 40));
                     }
                 }
+                "manage_subagents" | "subagent" => {
+                    return format_manage_subagents_summary(val, false);
+                }
                 _ => {}
             }
 
@@ -467,15 +620,24 @@ pub fn clean_tool_args(name: &str, raw_args: &str) -> String {
                 if let Some((_, v)) = obj.iter().next() {
                     if let Some(s) = v.as_str() {
                         return corex_core::truncate_ellipsis(s, 60).to_string();
+                    } else if let Some(arr) = v.as_array() {
+                        return format!("{} items", arr.len());
+                    } else if v.is_object() {
+                        return "{...}".to_string();
                     } else {
                         return corex_core::truncate_ellipsis(&v.to_string(), 60).to_string();
                     }
                 }
             }
             let formatted_pairs: Vec<String> = obj.iter()
+                .filter(|(_, v)| !v.is_null())
                 .map(|(k, v)| {
                     if let Some(s) = v.as_str() {
                         format!("{}={}", k, corex_core::truncate_ellipsis(s, 30))
+                    } else if let Some(arr) = v.as_array() {
+                        format!("{}={} items", k, arr.len())
+                    } else if v.is_object() {
+                        format!("{}={{...}}", k)
                     } else {
                         format!("{}={}", k, v)
                     }
@@ -566,7 +728,7 @@ pub fn edit_diff_rows(tool_name: &str, raw_args: &str) -> Vec<DiffRow> {
 /// `---`/`+++` are only file headers while no hunk has started: an added line whose own text
 /// begins with `++ ` reaches us as `+++ `, and reading that as a header would swallow the change.
 /// A `diff --git` line starts the next file, so it reopens the header section.
-fn patch_rows(patch: &str) -> Vec<DiffRow> {
+pub(crate) fn patch_rows(patch: &str) -> Vec<DiffRow> {
     let mut rows = Vec::new();
     let mut pre_image: Option<String> = None;
     let mut in_hunks = false;
@@ -690,20 +852,38 @@ pub fn format_tool_call_spans(name: &str, raw_args: &str, theme: &Theme, full: b
                 .and_then(|v| v.get("command").or_else(|| v.get("CommandLine")).and_then(|c| c.as_str()))
                 .unwrap_or(raw_args)
                 .trim();
-            // Commands stand out from their output on a shaded chip, with the yellow prompt of
-            // the approval rail.
-            let chip = Style::default().bg(theme.code_bg);
             let shown = if full {
                 cmd.to_string()
             } else {
                 let first = cmd.lines().next().unwrap_or("");
-                let cut = corex_core::truncate_ellipsis(first, 70);
+                let cut = corex_core::truncate_ellipsis(first, 74);
                 if first.len() < cmd.len() && !cut.ends_with("...") { format!("{cut} …") } else { cut }
             };
             vec![
-                Span::styled("$ ", chip.fg(theme.accent_yellow).add_modifier(Modifier::BOLD)),
-                Span::styled(shown, chip.fg(theme.text_strong)),
-                Span::styled(" ", chip),
+                Span::styled("$ ", Style::default().fg(theme.accent_yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(shown, Style::default().fg(theme.text_strong)),
+            ]
+        }
+        "fleet_run_command" | "fleet_broadcast_command" => {
+            let node = args_val.as_ref()
+                .and_then(|v| v.get("node_id").and_then(|n| n.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if name == "fleet_broadcast_command" { "fleet" } else { "remote" });
+            let cmd = args_val.as_ref()
+                .and_then(|v| v.get("command").and_then(|c| c.as_str()))
+                .unwrap_or(raw_args)
+                .trim();
+            let shown = if full {
+                cmd.to_string()
+            } else {
+                let first = cmd.lines().next().unwrap_or("");
+                let cut = corex_core::truncate_ellipsis(first, 68);
+                if first.len() < cmd.len() && !cut.ends_with("...") { format!("{cut} …") } else { cut }
+            };
+            vec![
+                Span::styled(format!("@{node} $ "), Style::default().fg(theme.accent_yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(shown, Style::default().fg(theme.text_strong)),
             ]
         }
         "read_file" => {
@@ -828,14 +1008,26 @@ pub fn format_tool_call_spans(name: &str, raw_args: &str, theme: &Theme, full: b
                 .unwrap_or("")
                 .trim();
             let first_line = prompt.lines().next().unwrap_or(prompt);
-            let display_desc = if first_line.is_empty() {
+            let display_desc = if prompt.is_empty() {
                 role.to_string()
+            } else if full {
+                format!("{role}\n  {prompt}")
             } else {
                 format!("{} {}", role, corex_core::truncate_ellipsis(first_line, 50))
             };
             vec![
                 Span::styled("agent ", Style::default().fg(theme.accent_purple).add_modifier(Modifier::BOLD)),
                 Span::styled(display_desc, Style::default().fg(theme.gray)),
+            ]
+        }
+        "manage_subagents" | "subagent" => {
+            let summary = args_val
+                .as_ref()
+                .map(|v| format_manage_subagents_summary(v, full))
+                .unwrap_or_else(|| corex_core::truncate_ellipsis(raw_args, 60));
+            vec![
+                Span::styled("agents ", Style::default().fg(theme.accent_purple).add_modifier(Modifier::BOLD)),
+                Span::styled(summary, Style::default().fg(theme.gray)),
             ]
         }
         "ask_user" => {
@@ -846,6 +1038,209 @@ pub fn format_tool_call_spans(name: &str, raw_args: &str, theme: &Theme, full: b
             vec![
                 Span::styled("ask ", Style::default().fg(theme.accent_cyan).add_modifier(Modifier::BOLD)),
                 Span::styled(summary, Style::default().fg(theme.gray)),
+            ]
+        }
+        "read_many_files" => {
+            let paths: Vec<String> = args_val
+                .as_ref()
+                .and_then(|v| v.get("paths").and_then(|p| p.as_array()))
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(format_relative_path)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let text = if paths.is_empty() {
+                corex_core::truncate_ellipsis(raw_args, 60)
+            } else if full {
+                format!("{} files\n{}", paths.len(), paths.iter().map(|p| format!("  · {p}")).collect::<Vec<_>>().join("\n"))
+            } else if paths.len() <= 2 {
+                paths.join(", ")
+            } else {
+                format!("{} files ({}, {}, +{})", paths.len(), paths[0], paths[1], paths.len() - 2)
+            };
+            vec![
+                Span::styled("read ", Style::default().fg(theme.accent_blue).add_modifier(Modifier::BOLD)),
+                Span::styled(text, Style::default().fg(theme.gray)),
+            ]
+        }
+        "read_image" => {
+            let path = args_val
+                .as_ref()
+                .and_then(|v| v.get("file_path").or_else(|| v.get("path")).and_then(|p| p.as_str()))
+                .unwrap_or(raw_args);
+            vec![
+                Span::styled("image ", Style::default().fg(theme.accent_blue).add_modifier(Modifier::BOLD)),
+                Span::styled(format_relative_path(path), Style::default().fg(theme.gray)),
+            ]
+        }
+        "read_document" => {
+            let path = args_val
+                .as_ref()
+                .and_then(|v| v.get("file_path").or_else(|| v.get("path")).and_then(|p| p.as_str()))
+                .unwrap_or(raw_args);
+            let pages = args_val
+                .as_ref()
+                .and_then(|v| v.get("pages").and_then(|p| p.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let rel = format_relative_path(path);
+            let text = match pages {
+                Some(p) => format!("{rel} (pages {p})"),
+                None => rel,
+            };
+            vec![
+                Span::styled("doc ", Style::default().fg(theme.accent_blue).add_modifier(Modifier::BOLD)),
+                Span::styled(text, Style::default().fg(theme.gray)),
+            ]
+        }
+        "write_todos" => {
+            let todos = args_val.as_ref().and_then(|v| v.get("todos").and_then(|t| t.as_array()));
+            let text = match todos {
+                Some(arr) if full => {
+                    let mut lines = vec![format!("{} items", arr.len())];
+                    for item in arr {
+                        let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+                        let mark = match status {
+                            "completed" => "x",
+                            "in_progress" => "~",
+                            _ => " ",
+                        };
+                        let title = item.get("description").or_else(|| item.get("content")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                        lines.push(format!("  [{mark}] {}", corex_core::truncate_ellipsis(title, 64)));
+                    }
+                    lines.join("\n")
+                }
+                Some(arr) => format!("{} items", arr.len()),
+                None => "...".to_string(),
+            };
+            vec![
+                Span::styled("todos ", Style::default().fg(theme.accent_cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(text, Style::default().fg(theme.gray)),
+            ]
+        }
+        "manage_task" | "tasks" | "list_background_processes" | "read_background_output" | "kill_background_process" | "write_background_input" => {
+            let action = match name {
+                "list_background_processes" => "list",
+                "read_background_output" => "output",
+                "kill_background_process" => "kill",
+                "write_background_input" => "input",
+                _ => args_val.as_ref().and_then(|v| v.get("action").and_then(|a| a.as_str())).unwrap_or("list"),
+            };
+            let tid = args_val.as_ref().and_then(|v| {
+                v.get("task_id")
+                    .or_else(|| v.get("pid"))
+                    .and_then(|p| p.as_u64().map(|n| n.to_string()).or_else(|| p.as_str().map(str::to_string)))
+            });
+            let text = match tid {
+                Some(id) => format!("{action} {id}"),
+                None => action.to_string(),
+            };
+            vec![
+                Span::styled("task ", Style::default().fg(theme.accent_yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(text, Style::default().fg(theme.gray)),
+            ]
+        }
+        "schedule" => {
+            let action = args_val
+                .as_ref()
+                .and_then(|v| v.get("action").and_then(|a| a.as_str()))
+                .unwrap_or("create");
+            let id = args_val
+                .as_ref()
+                .and_then(|v| v.get("schedule_id").or_else(|| v.get("id")).and_then(|s| s.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let when = args_val.as_ref().and_then(|v| {
+                v.get("cron_expression")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| v.get("duration_seconds").and_then(|d| d.as_u64()).map(|d| format!("in {d}s")))
+            });
+            let prompt = args_val
+                .as_ref()
+                .and_then(|v| v.get("prompt").and_then(|s| s.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut parts = vec![action.to_string()];
+            if let Some(i) = id {
+                parts.push(i.to_string());
+            }
+            if let Some(w) = when {
+                parts.push(w);
+            }
+            let head = parts.join(" ");
+            let text = match prompt {
+                Some(p) => format!("{head} · \"{}\"", corex_core::truncate_ellipsis(p, 40)),
+                None => head,
+            };
+            vec![
+                Span::styled("schedule ", Style::default().fg(theme.accent_purple).add_modifier(Modifier::BOLD)),
+                Span::styled(text, Style::default().fg(theme.gray)),
+            ]
+        }
+        "browser" => {
+            vec![
+                Span::styled("browser ", Style::default().fg(theme.accent_cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(super::browser_run::describe(raw_args), Style::default().fg(theme.gray)),
+            ]
+        }
+        "search_sessions" => {
+            let q = args_val
+                .as_ref()
+                .and_then(|v| v.get("query").and_then(|s| s.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let display = match q {
+                Some(q) => format!("\"{}\"", corex_core::truncate_ellipsis(q, 56)),
+                None => "…".to_string(),
+            };
+            vec![
+                Span::styled("sessions ", Style::default().fg(theme.accent_blue).add_modifier(Modifier::BOLD)),
+                Span::styled(display, Style::default().fg(theme.gray)),
+            ]
+        }
+        "corex_settings" => {
+            let action = args_val.as_ref().and_then(|v| v.get("action").and_then(|s| s.as_str())).unwrap_or("get");
+            let key = args_val.as_ref().and_then(|v| v.get("key").and_then(|s| s.as_str())).map(str::trim).filter(|s| !s.is_empty());
+            let text = match key {
+                Some(k) => format!("{action} {k}"),
+                None => action.to_string(),
+            };
+            vec![
+                Span::styled("settings ", Style::default().fg(theme.accent_cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(text, Style::default().fg(theme.gray)),
+            ]
+        }
+        "save_memory" => {
+            let fact = args_val.as_ref().and_then(|v| v.get("fact").and_then(|s| s.as_str())).unwrap_or(raw_args);
+            vec![
+                Span::styled("memory ", Style::default().fg(theme.accent_purple).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("\"{}\"", corex_core::truncate_ellipsis(fact, 56)), Style::default().fg(theme.gray)),
+            ]
+        }
+        "diagnostics" => {
+            let path = args_val.as_ref().and_then(|v| v.get("path").and_then(|s| s.as_str())).unwrap_or(".");
+            vec![
+                Span::styled("diag ", Style::default().fg(theme.accent_yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(format_relative_path(path), Style::default().fg(theme.gray)),
+            ]
+        }
+        "update_topic" => {
+            let title = args_val.as_ref().and_then(|v| v.get("title").or_else(|| v.get("topic")).and_then(|s| s.as_str())).unwrap_or(raw_args);
+            vec![
+                Span::styled("topic ", Style::default().fg(theme.accent_cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(corex_core::truncate_ellipsis(title, 56), Style::default().fg(theme.gray)),
+            ]
+        }
+        "get_internal_docs" => {
+            let path = args_val.as_ref().and_then(|v| v.get("path").or_else(|| v.get("query")).and_then(|s| s.as_str())).unwrap_or("index");
+            vec![
+                Span::styled("docs ", Style::default().fg(theme.accent_blue).add_modifier(Modifier::BOLD)),
+                Span::styled(corex_core::truncate_ellipsis(path, 56), Style::default().fg(theme.gray)),
             ]
         }
         _ => {
@@ -862,10 +1257,13 @@ pub fn format_tool_call_spans(name: &str, raw_args: &str, theme: &Theme, full: b
 const PASTE_TAG_PREFIXES: [&str; 2] = ["[Pasted text #", "[Image #"];
 
 /// Start of the first paste tag in `text`.
-/// Splits spans into one group per line of their text. A continuation starts with blanks as wide
-/// as the first span, in its style, so the lines of a command stay on its chip.
+/// Splits spans into one group per line of their text. Continuation rows start with plain spaces
+/// matching the width of the leading verb/prompt span so multi-line commands align cleanly.
 pub fn split_spans_at_newlines(spans: Vec<Span<'static>>) -> Vec<Vec<Span<'static>>> {
-    let lead = spans.first().map(|s| Span::styled(" ".repeat(s.content.chars().count()), s.style));
+    let lead = (spans.len() > 1)
+        .then(|| spans.first().filter(|s| !s.content.contains('\n')))
+        .flatten()
+        .map(|s| Span::raw(" ".repeat(unicode_width::UnicodeWidthStr::width(s.content.as_ref()))));
     let mut groups = vec![Vec::new()];
     for span in spans {
         let mut parts = span.content.split('\n');
@@ -966,7 +1364,7 @@ fn format_input_range<'a>(text: &'a str, from: usize, to: usize, theme: &Theme) 
                     InputKind::Plain => Style::default(),
                     InputKind::PasteTag => Style::default()
                         .fg(theme.accent_cyan)
-                        .bg(Color::Rgb(25, 45, 65))
+                        .bg(theme.selected_bg)
                         .add_modifier(Modifier::BOLD),
                     InputKind::AtPath => Style::default().fg(theme.accent_purple),
                 };
@@ -1020,7 +1418,7 @@ pub fn format_input_with_cursor<'a>(
             spans.push(Span::styled(
                 tag,
                 Style::default()
-                    .fg(Color::Rgb(20, 20, 20))
+                    .fg(theme.cursor_fg)
                     .bg(theme.accent_blue)
                     .add_modifier(Modifier::BOLD),
             ));
@@ -1037,7 +1435,7 @@ pub fn format_input_with_cursor<'a>(
     spans.push(Span::styled(
         char_str,
         Style::default()
-            .fg(Color::Rgb(20, 20, 20))
+            .fg(theme.cursor_fg)
             .bg(theme.accent_blue)
             .add_modifier(Modifier::BOLD),
     ));
@@ -1233,5 +1631,46 @@ mod tests {
             format_tool_call_summary("ask_user", raw),
             "Asking user: ¿De qué tipo quieres los comandos?"
         );
+    }
+
+    #[test]
+    fn manage_subagents_parallel_formats_cleanly_without_raw_json() {
+        let theme = Theme::default();
+        let raw = r#"{"action":"parallel","tasks":[{"role":"Hardware","prompt":"Inspect hardware"},{"role":"Security","prompt":"Audit security"}]}"#;
+        let collapsed: String = format_tool_call_spans("manage_subagents", raw, &theme, false)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(collapsed, "agents parallel · 2 tasks (Hardware, Security)");
+        assert!(!collapsed.contains("[{\""));
+
+        let expanded: String = format_tool_call_spans("manage_subagents", raw, &theme, true)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(expanded.contains("  · Hardware: Inspect hardware"), "{expanded}");
+        assert!(expanded.contains("  · Security: Audit security"), "{expanded}");
+    }
+
+    #[test]
+    fn other_tools_format_cleanly_without_raw_json_arrays() {
+        let theme = Theme::default();
+        let todos = r#"{"todos":[{"id":"1","description":"First task","status":"pending"},{"id":"2","description":"Second task","status":"completed"}]}"#;
+        let todos_text: String = format_tool_call_spans("write_todos", todos, &theme, false)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(todos_text, "todos 2 items");
+
+        let many = r#"{"paths":["src/a.rs","src/b.rs","src/c.rs"]}"#;
+        let many_text: String = format_tool_call_spans("read_many_files", many, &theme, false)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(many_text, "read 3 files (src/a.rs, src/b.rs, +1)");
+
+        let fallback = clean_tool_args("custom_mcp_tool", r#"{"items":[{"a":1},{"b":2}],"mode":"fast"}"#);
+        assert!(!fallback.contains("[{\""), "{fallback}");
+        assert!(fallback.contains("items=2 items"), "{fallback}");
     }
 }

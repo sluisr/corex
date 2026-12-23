@@ -165,9 +165,8 @@ pub fn format_fetch_result(url: &str, title: &str, content: &str) -> String {
     }
     md.push_str(content);
 
-    let truncated = if md.len() > 30000 {
-        let cut = safe_truncate_str(&md, 30000);
-        format!("{}\n\n[Content truncated after 30,000 characters]", cut)
+    let truncated = if md.len() > 14_000 {
+        corex_core::spill::trim_with_spill("web_fetch", &md, 10_000, 2_000)
     } else {
         md
     };
@@ -226,6 +225,7 @@ async fn search_results_deepseek(
     }
 
     let val: serde_json::Value = res.json().await?;
+    corex_core::pricing::record_deepseek_search_call();
     let results = val.get("results").and_then(|r| r.as_array()).cloned().unwrap_or_default();
     Ok(results)
 }
@@ -261,6 +261,7 @@ async fn fetch_with_deepseek(client: &reqwest::Client, api_key: &str, url: &str)
     }
 
     let val: serde_json::Value = res.json().await?;
+    corex_core::pricing::record_deepseek_fetch_call();
     let title = val.get("title").and_then(|t| t.as_str()).unwrap_or("").trim();
     let content = val.get("content").and_then(|c| c.as_str()).unwrap_or("").trim();
 
@@ -728,7 +729,7 @@ impl Tool for WebFetchTool {
     }
 
     fn description(&self) -> &'static str {
-        "Fetches the content of a web page URL and converts it into clean Markdown text: DeepSeek's fetch engine when DeepSeek is the active provider, otherwise a direct, SSRF-checked download."
+        "Fetches the content of a web page URL and converts it into clean Markdown text: uses a free SSRF-checked direct download first, falling back to DeepSeek's fetch engine when DeepSeek is active and the page requires JS/anti-bot rendering."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -762,81 +763,112 @@ impl Tool for WebFetchTool {
 
         let client = get_http_client();
 
-        if let Some(api_key) = resolve_api_key(context) {
-            match fetch_with_deepseek(client, &api_key, &url).await {
-                Ok(content) if !content.trim().is_empty() => {
-                    return Ok(ToolOutput::success(with_untrusted_notice(&content)));
-                }
-                Ok(_) | Err(_) => {
+        let direct_attempt = async {
+            let (target_fetch_url, mut resp) = match fetch_url_direct(client, &url).await {
+                Ok((final_url, r)) if r.status().is_success() => (final_url, r),
+                Ok((_, r)) => {
                     if let Some(alt_url) = alternative_www_url(&url) {
-                        if let Ok(alt_valid) = validate_url_for_ssrf(&alt_url).await {
-                            let alt_str = alt_valid.to_string();
-                            if let Ok(alt_content) = fetch_with_deepseek(client, &api_key, &alt_str).await {
-                                if !alt_content.trim().is_empty() {
-                                    return Ok(ToolOutput::success(with_untrusted_notice(&alt_content)));
-                                }
+                        if let Ok((alt_final, alt_resp)) = fetch_url_direct(client, &alt_url).await {
+                            if alt_resp.status().is_success() {
+                                (alt_final, alt_resp)
+                            } else {
+                                return Err(format!("HTTP {} error when fetching {}", r.status(), url));
                             }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Direct HTTP fallback with per-hop SSRF validation.
-        let (target_fetch_url, mut resp) = match fetch_url_direct(client, &url).await {
-            Ok((final_url, r)) if r.status().is_success() => (final_url, r),
-            Ok((_, r)) => {
-                if let Some(alt_url) = alternative_www_url(&url) {
-                    if let Ok((alt_final, alt_resp)) = fetch_url_direct(client, &alt_url).await {
-                        if alt_resp.status().is_success() {
-                            (alt_final, alt_resp)
                         } else {
-                            return Ok(ToolOutput::error(format!("HTTP {} error when fetching {}", r.status(), url)));
+                            return Err(format!("HTTP {} error when fetching {}", r.status(), url));
                         }
                     } else {
-                        return Ok(ToolOutput::error(format!("HTTP {} error when fetching {}", r.status(), url)));
+                        return Err(format!("HTTP {} error when fetching {}", r.status(), url));
                     }
-                } else {
-                    return Ok(ToolOutput::error(format!("HTTP {} error when fetching {}", r.status(), url)));
+                }
+                Err(e) => return Err(e),
+            };
+
+            if let Some(len) = resp.content_length() {
+                if len > 10 * 1024 * 1024 {
+                    return Err(format!(
+                        "Resource at {} is too large ({} bytes). Maximum allowed fetch limit is 10 MB.",
+                        url, len
+                    ));
                 }
             }
-            Err(e) => return Ok(ToolOutput::error(e)),
+
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            if classify_content_type(content_type.as_deref()).is_none() {
+                return Err(unreadable_type_message(&target_fetch_url, content_type.as_deref()));
+            }
+            const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                let to_take = chunk.len().min(MAX_DOWNLOAD_BYTES.saturating_sub(bytes.len()));
+                bytes.extend_from_slice(&chunk[..to_take]);
+                if bytes.len() >= MAX_DOWNLOAD_BYTES {
+                    break;
+                }
+            }
+            render_fetched_body(&target_fetch_url, content_type.as_deref(), &bytes)
+        }
+        .await;
+
+        let needs_js_fallback = match &direct_attempt {
+            Ok(rendered) => looks_like_js_or_bot_shell(rendered),
+            Err(e) => !e.contains("is not readable text") && !e.contains("10 MB"),
         };
 
-        if let Some(len) = resp.content_length() {
-            if len > 10 * 1024 * 1024 {
-                return Ok(ToolOutput::error(format!(
-                    "Resource at {} is too large ({} bytes). Maximum allowed fetch limit is 10 MB.",
-                    url, len
-                )));
+        if let Ok(rendered) = direct_attempt {
+            if !needs_js_fallback {
+                return Ok(ToolOutput::success(rendered));
+            }
+            // Direct fetch succeeded with a thin JS shell; try at most ONE paid DeepSeek Fetch call.
+            if let Some(api_key) = resolve_api_key(context) {
+                if let Ok(content) = fetch_with_deepseek(client, &api_key, &url).await {
+                    if !content.trim().is_empty() {
+                        return Ok(ToolOutput::success(with_untrusted_notice(&content)));
+                    }
+                }
+            }
+            return Ok(ToolOutput::success(rendered));
+        }
+
+        let direct_err = direct_attempt.unwrap_err();
+        if needs_js_fallback {
+            if let Some(api_key) = resolve_api_key(context) {
+                if let Ok(content) = fetch_with_deepseek(client, &api_key, &url).await {
+                    if !content.trim().is_empty() {
+                        return Ok(ToolOutput::success(with_untrusted_notice(&content)));
+                    }
+                }
             }
         }
-
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        // Refuse before downloading anything when the type can only produce garbage.
-        if classify_content_type(content_type.as_deref()).is_none() {
-            return Ok(ToolOutput::error(unreadable_type_message(&target_fetch_url, content_type.as_deref())));
-        }
-
-        let mut bytes = Vec::new();
-        const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            let to_take = chunk.len().min(MAX_DOWNLOAD_BYTES.saturating_sub(bytes.len()));
-            bytes.extend_from_slice(&chunk[..to_take]);
-            if bytes.len() >= MAX_DOWNLOAD_BYTES {
-                break;
-            }
-        }
-
-        match render_fetched_body(&target_fetch_url, content_type.as_deref(), &bytes) {
-            Ok(text) => Ok(ToolOutput::success(text)),
-            Err(msg) => Ok(ToolOutput::error(msg)),
-        }
+        Ok(ToolOutput::error(direct_err))
     }
+}
+
+fn looks_like_js_or_bot_shell(rendered: &str) -> bool {
+    let body = rendered
+        .split_once("\n\n")
+        .map(|(_, rest)| rest)
+        .unwrap_or(rendered)
+        .trim();
+    if body.len() < 180 {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    body.len() < 1200
+        && [
+            "enable javascript",
+            "javascript is required",
+            "just a moment...",
+            "checking your browser",
+            "please verify you are human",
+            "attention required! | cloudflare",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 #[cfg(test)]

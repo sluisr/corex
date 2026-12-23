@@ -159,6 +159,41 @@ impl ProjectState {
     }
 }
 
+/// Permission mode a directory was last left in (YOLO, accept-edits, plan). It lives next to
+/// `state.json` in the user's state dir, outside the repository, so a cloned repo can never ship
+/// a mode that skips approvals: only a mode switch made in this directory is remembered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProjectMode {
+    #[serde(default)]
+    pub yolo_mode: YoloMode,
+    #[serde(default)]
+    pub accept_edits: bool,
+    #[serde(default)]
+    pub plan_mode: bool,
+}
+
+impl ProjectMode {
+    pub fn path(workspace: &Path) -> PathBuf {
+        corex_state_dir().join("projects").join(project_key(workspace)).join("mode.json")
+    }
+
+    pub fn load(workspace: &Path) -> Option<Self> {
+        serde_json::from_str(&fs::read_to_string(Self::path(workspace)).ok()?).ok()
+    }
+
+    pub fn save(&self, workspace: &Path) -> anyhow::Result<()> {
+        if cfg!(test) && !isolated_home() {
+            return Ok(());
+        }
+        let path = Self::path(workspace);
+        if let Some(dir) = path.parent() {
+            crate::secure_fs::ensure_private_dir(dir)?;
+        }
+        crate::secure_fs::write_private_atomic(&path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlashSettings {
@@ -275,6 +310,8 @@ struct LocalOverrides {
     compact_threshold_tokens: Option<usize>,
     history_token_limit: Option<usize>,
     context_window_tokens: Option<usize>,
+    max_output_tokens: Option<u32>,
+    max_turns_per_prompt: Option<usize>,
     yolo_mode: Option<serde_json::Value>,
     local_llm_enabled: Option<bool>,
 }
@@ -289,13 +326,21 @@ const SETTINGS_ORDER: &[&str] = &[
     "reasoning_effort",
     "yolo_mode",
     "auto_compact",
+    "tool_logs",
+    "log_preview_lines",
     "edit_diff",
     "edit_diff_lines",
+    "thinking_display",
+    "show_web_activity",
     "compact_threshold_tokens",
+    "compact_model",
     "history_token_limit",
     "context_window_tokens",
+    "max_output_tokens",
+    "max_turns_per_prompt",
     "user_name",
     "user_color",
+    "user_name_color",
     "exports_dir",
     "allowed_commands",
     "local_llm_enabled",
@@ -502,6 +547,69 @@ impl HooksConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogDisplayMode {
+    Off,
+    #[default]
+    Compact,
+    Full,
+}
+
+impl LogDisplayMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Compact, Self::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Compact => "compact",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingDisplayMode {
+    Off,
+    #[default]
+    Collapsed,
+    Expanded,
+}
+
+impl ThinkingDisplayMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Collapsed, Self::Expanded];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Collapsed => "collapsed",
+            Self::Expanded => "expanded",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewPreset {
+    Minimal,
+    Balanced,
+    Full,
+    Custom,
+}
+
+impl ViewPreset {
+    pub const SELECTABLE: [Self; 3] = [Self::Minimal, Self::Balanced, Self::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Balanced => "balanced",
+            Self::Full => "full",
+            Self::Custom => "custom",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_api_key")]
@@ -538,7 +646,7 @@ pub struct Config {
     pub local_llm_model: String,
     #[serde(default = "default_auto_compact")]
     pub auto_compact: bool,
-    #[serde(default)]
+    #[serde(default = "default_deepseek_web_tools")]
     pub deepseek_web_tools: bool,
     // Off: no temperature is sent, so the provider uses its own default.
     #[serde(default)]
@@ -546,12 +654,24 @@ pub struct Config {
     /// Newest images sent with each request; `0` sends all of them.
     #[serde(default = "default_recent_images")]
     pub recent_images: usize,
+    /// How tool/command log bodies are shown in the TUI (off | compact | full).
+    #[serde(default)]
+    pub tool_logs: LogDisplayMode,
+    /// Visual rows of a tool/command log shown before Ctrl+O when `tool_logs == compact` (`0` = all).
+    #[serde(default = "default_log_preview_lines")]
+    pub log_preview_lines: usize,
     /// Draw the change behind each file edit in the conversation (default: true).
     #[serde(default = "default_auto_compact")]
     pub edit_diff: bool,
     /// Rows of an edit's diff shown before Ctrl+O; `0` shows all of it.
     #[serde(default = "default_edit_diff_lines")]
     pub edit_diff_lines: usize,
+    /// How model reasoning (`Thought`) blocks are displayed (off | collapsed | expanded).
+    #[serde(default)]
+    pub thinking_display: ThinkingDisplayMode,
+    /// Show server-side web search/page-open lines (`· Opened ...` / `· Searched ...`) in chat.
+    #[serde(default = "default_show_web_activity")]
+    pub show_web_activity: bool,
     #[serde(default)]
     pub wheel_acceleration: WheelAcceleration,
     /// Terminal (OSC 9 + BEL) and desktop notifications on approvals or long turns (default: true).
@@ -562,6 +682,8 @@ pub struct Config {
     /// counts as unset.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_threshold_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_model: Option<String>,
     /// Hard cap on the history sent per request; older turns are dropped above it.
     /// Unset: 90% of the context window, and never below the compaction threshold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -570,6 +692,10 @@ pub struct Config {
     /// (see `providers::default_context_window`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default = "default_max_turns_per_prompt")]
+    pub max_turns_per_prompt: usize,
     /// Most context sent per request, whatever the model allows; compaction runs at 80% of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_limit_tokens: Option<usize>,
@@ -593,6 +719,9 @@ pub struct Config {
     /// Colour of the user's messages, as `#rrggbb`. Unset: the theme's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_color: Option<String>,
+    /// Colour of the name label on the user's messages, as `#rrggbb`. Unset: the theme accent.
+    #[serde(default, alias = "user_label_color", skip_serializing_if = "Option::is_none")]
+    pub user_name_color: Option<String>,
     /// Where `/export` saves chats, one folder per project inside. Unset: `~/.corex/exports`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exports_dir: Option<String>,
@@ -600,6 +729,10 @@ pub struct Config {
 
 fn default_auto_compact() -> bool {
     true
+}
+
+fn default_deepseek_web_tools() -> bool {
+    false
 }
 
 fn default_notifications() -> bool {
@@ -610,8 +743,24 @@ fn default_edit_diff_lines() -> usize {
     15
 }
 
+pub const DEFAULT_LOG_PREVIEW_LINES: usize = 5;
+
+fn default_log_preview_lines() -> usize {
+    DEFAULT_LOG_PREVIEW_LINES
+}
+
+fn default_show_web_activity() -> bool {
+    true
+}
+
 fn default_recent_images() -> usize {
     3
+}
+
+pub const DEFAULT_MAX_TURNS_PER_PROMPT: usize = 50;
+
+fn default_max_turns_per_prompt() -> usize {
+    DEFAULT_MAX_TURNS_PER_PROMPT
 }
 
 /// Compaction threshold that earlier versions applied to every model and saved to `settings.json`.
@@ -756,23 +905,31 @@ impl Default for Config {
             local_llm_url: default_local_llm_url(),
             local_llm_model: default_local_llm_model(),
             auto_compact: default_auto_compact(),
-            deepseek_web_tools: false,
+            deepseek_web_tools: default_deepseek_web_tools(),
             temperature_enabled: false,
             recent_images: default_recent_images(),
+            tool_logs: LogDisplayMode::default(),
+            log_preview_lines: default_log_preview_lines(),
             edit_diff: true,
             edit_diff_lines: default_edit_diff_lines(),
+            thinking_display: ThinkingDisplayMode::default(),
+            show_web_activity: default_show_web_activity(),
             wheel_acceleration: WheelAcceleration::default(),
             notifications: default_notifications(),
             compact_threshold_tokens: None,
+            compact_model: None,
             history_token_limit: None,
             context_window_tokens: None,
             context_limit_tokens: None,
+            max_output_tokens: None,
+            max_turns_per_prompt: default_max_turns_per_prompt(),
             allowed_commands: Vec::new(),
             providers: Vec::new(),
             active_provider: None,
             provider_api_keys: HashMap::new(),
             user_name: None,
             user_color: None,
+            user_name_color: None,
             exports_dir: None,
         }
     }
@@ -787,19 +944,27 @@ pub const AGENT_SETTABLE: &[&str] = &[
     "deepseek_web_tools",
     "temperature_enabled",
     "recent_images",
+    "tool_logs",
+    "log_preview_lines",
     "edit_diff",
     "edit_diff_lines",
+    "thinking_display",
+    "show_web_activity",
     "wheel_acceleration",
     "notifications",
     "compact_threshold_tokens",
+    "compact_model",
     "history_token_limit",
     "context_window_tokens",
     "context_limit_tokens",
+    "max_output_tokens",
+    "max_turns_per_prompt",
     "local_llm_enabled",
     "local_llm_url",
     "local_llm_model",
     "user_name",
     "user_color",
+    "user_name_color",
     "exports_dir",
     "yolo_mode",
     "allowed_commands",
@@ -808,7 +973,16 @@ pub const AGENT_SETTABLE: &[&str] = &[
     "hooks",
 ];
 
-pub const AGENT_SETTABLE_ALWAYS_ASK: &[&str] = &["yolo_mode", "allowed_commands", "providers", "mcp_servers"];
+pub const AGENT_SETTABLE_ALWAYS_ASK: &[&str] = &[
+    "yolo_mode",
+    "allowed_commands",
+    "providers",
+    "mcp_servers",
+    "hooks",
+    "local_llm_url",
+    "local_llm_enabled",
+    "active_provider",
+];
 
 const HIDDEN: &str = "[hidden]";
 
@@ -845,6 +1019,7 @@ impl Config {
     }
 
     pub fn set_agent_setting(&mut self, key: &str, value: serde_json::Value) -> Result<(), String> {
+        let key = if key == "user_label_color" { "user_name_color" } else { key };
         if !AGENT_SETTABLE.contains(&key) {
             return Err(match key {
                 "api_key" | "provider_api_keys" => "API keys are changed only by the user, with /key.".to_string(),
@@ -863,19 +1038,30 @@ impl Config {
             "deepseek_web_tools" => self.deepseek_web_tools = new.deepseek_web_tools,
             "temperature_enabled" => self.temperature_enabled = new.temperature_enabled,
             "recent_images" => self.recent_images = new.recent_images,
+            "tool_logs" => self.tool_logs = new.tool_logs,
+            "log_preview_lines" => self.log_preview_lines = new.log_preview_lines,
             "edit_diff" => self.edit_diff = new.edit_diff,
             "edit_diff_lines" => self.edit_diff_lines = new.edit_diff_lines,
+            "thinking_display" => self.thinking_display = new.thinking_display,
+            "show_web_activity" => self.show_web_activity = new.show_web_activity,
             "wheel_acceleration" => self.wheel_acceleration = new.wheel_acceleration,
             "notifications" => self.notifications = new.notifications,
             "compact_threshold_tokens" => self.compact_threshold_tokens = new.compact_threshold_tokens,
+            "compact_model" => self.compact_model = new.compact_model,
             "history_token_limit" => self.history_token_limit = new.history_token_limit,
             "context_window_tokens" => self.context_window_tokens = new.context_window_tokens,
             "context_limit_tokens" => self.context_limit_tokens = new.context_limit_tokens,
+            "max_output_tokens" => self.max_output_tokens = new.max_output_tokens,
+            "max_turns_per_prompt" => self.max_turns_per_prompt = new.max_turns_per_prompt,
             "local_llm_enabled" => self.local_llm_enabled = new.local_llm_enabled,
-            "local_llm_url" => self.local_llm_url = new.local_llm_url,
+            "local_llm_url" => {
+                validate_local_llm_url(&new.local_llm_url)?;
+                self.local_llm_url = new.local_llm_url;
+            }
             "local_llm_model" => self.local_llm_model = new.local_llm_model,
             "user_name" => self.user_name = new.user_name,
             "user_color" => self.user_color = new.user_color,
+            "user_name_color" => self.user_name_color = new.user_name_color,
             "exports_dir" => self.exports_dir = new.exports_dir,
             "yolo_mode" => self.yolo_mode = new.yolo_mode,
             "allowed_commands" => self.allowed_commands = new.allowed_commands,
@@ -896,13 +1082,105 @@ impl Config {
                 }
                 self.mcp_servers = servers;
             }
+            "hooks" => self.hooks = new.hooks,
             _ => {}
         }
         Ok(())
     }
 }
 
+pub fn validate_local_llm_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "local_llm_url must be a valid http:// (loopback/LAN only) or https:// URL".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("local_llm_url must not contain embedded userinfo credentials".to_string());
+    }
+    let Some(raw_host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err("local_llm_url is missing a host".to_string());
+    };
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+            let host_lower = host.to_ascii_lowercase();
+            if host_lower == "localhost" || host_lower.ends_with(".local") {
+                return Ok(());
+            }
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                let is_local_or_lan = match ip {
+                    std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+                    std::net::IpAddr::V6(v6) => {
+                        v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    }
+                };
+                if is_local_or_lan {
+                    return Ok(());
+                }
+            }
+            Err("Plaintext http:// for local_llm_url is only allowed on localhost or private LAN IPs; use https:// for remote endpoints.".to_string())
+        }
+        _ => Err("local_llm_url must start with http:// (loopback/LAN only) or https://".to_string()),
+    }
+}
+
 impl Config {
+    /// Derives the active visualizer preset from the current granular display fields.
+    pub fn view_preset(&self) -> ViewPreset {
+        if self.tool_logs == LogDisplayMode::Off
+            && !self.edit_diff
+            && self.thinking_display == ThinkingDisplayMode::Off
+            && !self.show_web_activity
+        {
+            ViewPreset::Minimal
+        } else if self.tool_logs == LogDisplayMode::Compact
+            && self.log_preview_lines == default_log_preview_lines()
+            && self.edit_diff
+            && self.edit_diff_lines == default_edit_diff_lines()
+            && self.thinking_display == ThinkingDisplayMode::Collapsed
+            && self.show_web_activity
+        {
+            ViewPreset::Balanced
+        } else if self.tool_logs == LogDisplayMode::Full
+            && self.edit_diff
+            && self.edit_diff_lines == 0
+            && self.thinking_display == ThinkingDisplayMode::Expanded
+            && self.show_web_activity
+        {
+            ViewPreset::Full
+        } else {
+            ViewPreset::Custom
+        }
+    }
+
+    /// Applies a named visualizer preset to all granular display fields.
+    pub fn apply_view_preset(&mut self, preset: ViewPreset) {
+        match preset {
+            ViewPreset::Minimal => {
+                self.tool_logs = LogDisplayMode::Off;
+                self.edit_diff = false;
+                self.thinking_display = ThinkingDisplayMode::Off;
+                self.show_web_activity = false;
+            }
+            ViewPreset::Balanced => {
+                self.tool_logs = LogDisplayMode::Compact;
+                self.log_preview_lines = default_log_preview_lines();
+                self.edit_diff = true;
+                self.edit_diff_lines = default_edit_diff_lines();
+                self.thinking_display = ThinkingDisplayMode::Collapsed;
+                self.show_web_activity = true;
+            }
+            ViewPreset::Full => {
+                self.tool_logs = LogDisplayMode::Full;
+                self.edit_diff = true;
+                self.edit_diff_lines = 0;
+                self.thinking_display = ThinkingDisplayMode::Expanded;
+                self.show_web_activity = true;
+            }
+            ViewPreset::Custom => {}
+        }
+    }
+
     /// Context window of the active model, in tokens.
     pub fn context_window(&self) -> usize {
         self.context_window_with_source().0
@@ -941,16 +1219,64 @@ impl Config {
             .and_then(|m| m.context_window)
     }
 
-    /// Prompt size, in tokens, above which auto-compaction runs.
     pub fn effective_compact_threshold(&self) -> usize {
         match self.compact_threshold_tokens {
             Some(t) if t > 0 && t != LEGACY_COMPACT_THRESHOLD_TOKENS => t,
-            _ => self.context_window() / 10 * 8,
+            _ => {
+                let (window, source) = self.context_window_with_source();
+                let base = window / 10 * 8;
+                if self.provider_kind() == crate::providers::ProviderKind::DeepSeek
+                    && !matches!(source, WindowSource::Settings | WindowSource::Limit)
+                {
+                    let cap = if is_pro_model(&self.model) { 160_000 } else { 320_000 };
+                    base.min(cap)
+                } else {
+                    base
+                }
+            }
+        }
+    }
+
+    pub fn effective_max_output_tokens(&self, is_thinking_disabled: bool) -> Option<u32> {
+        if let Some(explicit) = self.max_output_tokens {
+            return Some(explicit.max(256));
+        }
+        if self.is_deepseek_endpoint() && !self.local_llm_enabled {
+            Some(if is_thinking_disabled { 8_192 } else { 32_768 })
+        } else {
+            None
         }
     }
 
     /// Prompt size, in tokens, above which the oldest turns are dropped from a request.
     /// Never below the compaction threshold, so compaction gets to summarize first.
+    pub fn effective_compact_model(&self) -> String {
+        if let Some(ref m) = self.compact_model {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if self.provider_kind() == crate::providers::ProviderKind::DeepSeek {
+            "deepseek-flash".to_string()
+        } else {
+            self.model.clone()
+        }
+    }
+
+    pub fn effective_compact_threshold_with_headroom(&self, max_output_tokens: usize) -> usize {
+        let base = self.effective_compact_threshold();
+        let window = self.context_window();
+        let headroom = max_output_tokens.max(40_000);
+        if window > headroom {
+            base.min(window - headroom)
+        } else if window > max_output_tokens {
+            base.min(window - max_output_tokens)
+        } else {
+            base.min(window / 2).max(1)
+        }
+    }
+
     pub fn effective_history_limit(&self) -> usize {
         self.history_token_limit
             .filter(|&t| t > 0)
@@ -1585,6 +1911,12 @@ impl Config {
                         if let Some(t) = o.context_window_tokens.filter(roomy) {
                             config.context_window_tokens = Some(t);
                         }
+                        if let Some(m) = o.max_output_tokens.filter(|&m| m >= 256) {
+                            config.max_output_tokens = Some(m);
+                        }
+                        if let Some(t) = o.max_turns_per_prompt {
+                            config.max_turns_per_prompt = t;
+                        }
                         if o.yolo_mode.is_some() || o.local_llm_enabled.is_some() {
                             tracing::warn!(
                                 "Ignoring security-sensitive keys (yolo_mode/local_llm_enabled) in {}",
@@ -2016,10 +2348,17 @@ mod tests {
 
     #[test]
     fn context_limits_follow_the_provider_window() {
-        let deepseek = config_for(crate::providers::DEEPSEEK_ID);
-        assert_eq!(deepseek.context_window(), 1_000_000);
-        assert_eq!(deepseek.effective_compact_threshold(), 800_000);
-        assert_eq!(deepseek.effective_history_limit(), 900_000);
+        let mut deepseek_flash = config_for(crate::providers::DEEPSEEK_ID);
+        deepseek_flash.model = "deepseek-flash".to_string();
+        assert_eq!(deepseek_flash.context_window(), 1_000_000);
+        assert_eq!(deepseek_flash.effective_compact_threshold(), 320_000);
+        assert_eq!(deepseek_flash.effective_history_limit(), 900_000);
+
+        let mut deepseek_pro = config_for(crate::providers::DEEPSEEK_ID);
+        deepseek_pro.model = "deepseek-v4-pro".to_string();
+        assert_eq!(deepseek_pro.context_window(), 1_000_000);
+        assert_eq!(deepseek_pro.effective_compact_threshold(), 160_000);
+        assert_eq!(deepseek_pro.effective_history_limit(), 900_000);
 
         let anthropic = config_for(crate::providers::ANTHROPIC_ID);
         assert_eq!(anthropic.effective_compact_threshold(), 160_000);
@@ -2369,5 +2708,31 @@ mod tests {
         assert!(YoloMode::All.is_all());
         assert!(!YoloMode::Normal.is_all());
     }
+
+    #[test]
+    fn validate_local_llm_url_rejects_userinfo_and_remote_hosts() {
+        assert!(validate_local_llm_url("http://127.0.0.1:8080/v1").is_ok());
+        assert!(validate_local_llm_url("HTTP://LOCALHOST:11434/v1").is_ok());
+        assert!(validate_local_llm_url("http://mybox.LOCAL:8080/v1").is_ok());
+        assert!(validate_local_llm_url("http://192.168.1.50:8080/v1").is_ok());
+        assert!(validate_local_llm_url("http://127.0.0.1@evil.example.com/v1").is_err());
+        assert!(validate_local_llm_url("http://user:pass@127.0.0.1:8080/v1").is_err());
+        assert!(validate_local_llm_url("http://example.com/v1").is_err());
+        assert!(validate_local_llm_url("ftp://127.0.0.1/v1").is_err());
+    }
 }
 
+
+#[cfg(test)]
+mod project_mode_tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_mode_survives_a_round_trip() {
+        let mode = ProjectMode { yolo_mode: YoloMode::All, accept_edits: false, plan_mode: false };
+        let back: ProjectMode = serde_json::from_str(&serde_json::to_string(&mode).unwrap()).unwrap();
+        assert_eq!(back, mode);
+        let plan: ProjectMode = serde_json::from_str(r#"{"plan_mode": true}"#).unwrap();
+        assert_eq!(plan, ProjectMode { plan_mode: true, ..Default::default() });
+    }
+}

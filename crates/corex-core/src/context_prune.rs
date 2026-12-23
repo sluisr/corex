@@ -7,10 +7,12 @@
 use std::collections::HashSet;
 
 use crate::spill::{trim_with_spill, TRIM_MARKER};
-use crate::types::{Message, MessageContent};
+use crate::types::{ContentPart, Message, MessageContent};
 
 const STALE_SNAPSHOT_NOTE: &str = "[page snapshot omitted: a newer browser result follows, and refs from this one are stale]";
 const STALE_SNAPSHOT_MIN_LINES: usize = 20;
+const STALE_IMAGE_NOTE: &str = "[earlier image omitted]";
+pub const MAX_INLINE_IMAGES: usize = 2;
 
 /// Tool results with more characters than this are trimmed.
 pub const PRUNE_THRESHOLD_CHARS: usize = 8192;
@@ -86,6 +88,31 @@ pub fn collapse_stale_browser_snapshots(messages: &mut [Message]) {
         collapsed.push_str(STALE_SNAPSHOT_NOTE);
         messages[index].content = Some(MessageContent::Text(collapsed));
     }
+}
+
+pub fn collapse_stale_inline_images(messages: &mut [Message], keep_recent: usize) -> usize {
+    let mut locations: Vec<(usize, usize)> = Vec::new();
+    for (m_idx, msg) in messages.iter().enumerate() {
+        if let Some(MessageContent::Parts(parts)) = &msg.content {
+            for (p_idx, part) in parts.iter().enumerate() {
+                if part.image_url.is_some() || part.part_type == "image_url" {
+                    locations.push((m_idx, p_idx));
+                }
+            }
+        }
+    }
+    if locations.len() <= keep_recent {
+        return 0;
+    }
+    let to_drop = locations.len() - keep_recent;
+    for &(m_idx, p_idx) in &locations[..to_drop] {
+        if let Some(MessageContent::Parts(parts)) = &mut messages[m_idx].content {
+            if let Some(slot) = parts.get_mut(p_idx) {
+                *slot = ContentPart::text(STALE_IMAGE_NOTE);
+            }
+        }
+    }
+    to_drop
 }
 
 #[cfg(test)]

@@ -42,12 +42,17 @@ pub struct Theme {
     pub selected_bg: Color,
     /// Hairline rules between dialog sections.
     pub rule: Color,
-    /// Background of inline code spans.
+    /// Background of inline code spans and executed command bars.
     pub code_bg: Color,
+    /// Subtle warm background for a command waiting for approval, separating it from executed ones.
+    pub pending_bg: Color,
     /// Reasoning-effort scale shown in the footer: low < high < max (`none` uses `muted`).
     pub effort_low: Color,
     pub effort_high: Color,
     pub effort_max: Color,
+    /// Foreground drawn inside the `accent_blue` block cursor cell (dark on bright blue in dark
+    /// mode, white on deep blue in light mode).
+    pub cursor_fg: Color,
 }
 
 impl Default for Theme {
@@ -83,8 +88,8 @@ impl Theme {
             diff_added_fg: Color::Rgb(85, 255, 85),
             diff_removed_bg: Color::Rgb(102, 0, 0),
             diff_removed_fg: Color::Rgb(255, 85, 85),
-            gray: Color::Rgb(175, 175, 175),
-            dark_gray: Color::Rgb(140, 140, 140),
+            gray: Color::Rgb(178, 178, 178),
+            dark_gray: Color::Rgb(152, 152, 152),
             border: Color::Rgb(135, 175, 255),
             border_dim: Color::Rgb(95, 95, 95),
             // The accent blue at about 30% over a dark background, a stand-in for a translucent
@@ -93,7 +98,7 @@ impl Theme {
             error: Color::Rgb(225, 105, 105),
             success: Color::Rgb(105, 185, 135),
             warning: Color::Rgb(220, 180, 90),
-            muted: Color::Rgb(128, 138, 152),
+            muted: Color::Rgb(145, 154, 168),
             link: Color::Rgb(105, 185, 235),
             text_on_selected: Color::White,
             text_strong: Color::Rgb(225, 230, 240),
@@ -101,9 +106,11 @@ impl Theme {
             selected_bg: Color::Rgb(26, 38, 58),
             rule: Color::Rgb(50, 60, 75),
             code_bg: Color::Rgb(30, 35, 45),
+            pending_bg: Color::Rgb(50, 42, 26),
             effort_low: Color::Rgb(160, 200, 225),
             effort_high: Color::Rgb(185, 160, 225),
             effort_max: Color::Rgb(215, 165, 240),
+            cursor_fg: Color::Rgb(20, 20, 20),
         }
     }
 
@@ -122,15 +129,15 @@ impl Theme {
             diff_added_fg: Color::Rgb(0, 100, 0),
             diff_removed_bg: Color::Rgb(250, 215, 215),
             diff_removed_fg: Color::Rgb(160, 0, 0),
-            gray: Color::Rgb(80, 80, 80),
-            dark_gray: Color::Rgb(105, 105, 105),
+            gray: Color::Rgb(72, 72, 72),
+            dark_gray: Color::Rgb(85, 85, 85),
             border: Color::Rgb(25, 80, 190),
             border_dim: Color::Rgb(185, 185, 185),
             selection_bg: Color::Rgb(190, 210, 245),
             error: Color::Rgb(180, 35, 35),
             success: Color::Rgb(20, 115, 50),
             warning: Color::Rgb(150, 95, 0),
-            muted: Color::Rgb(95, 105, 120),
+            muted: Color::Rgb(80, 90, 105),
             link: Color::Rgb(0, 95, 170),
             text_on_selected: Color::Black,
             text_strong: Color::Rgb(25, 30, 40),
@@ -138,9 +145,11 @@ impl Theme {
             selected_bg: Color::Rgb(215, 226, 245),
             rule: Color::Rgb(205, 210, 220),
             code_bg: Color::Rgb(236, 238, 243),
+            pending_bg: Color::Rgb(250, 241, 214),
             effort_low: Color::Rgb(20, 105, 150),
             effort_high: Color::Rgb(100, 60, 170),
             effort_max: Color::Rgb(140, 40, 175),
+            cursor_fg: Color::White,
         }
     }
 

@@ -192,6 +192,8 @@ pub struct LlmClient {
     meter: crate::pricing::UsageMeter,
     // Prompt size the API reported for the last request, and how many messages that request had.
     last_prompt: Arc<Mutex<Option<(u64, usize)>>>,
+    include_global_tool_meter: bool,
+    suppress_title: bool,
 }
 
 impl LlmClient {
@@ -202,9 +204,11 @@ impl LlmClient {
             .read_timeout(Duration::from_secs(300))
             .connect_timeout(Duration::from_secs(10))
             .tcp_nodelay(true)
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            // Expire idle pooled sockets before upstream edges (30-60s) or local interface changes
+            // (e.g. bridges/VPN/Waydroid) leave stale descriptors that fail in ~13ms on reuse.
+            .pool_idle_timeout(Duration::from_secs(25))
+            .pool_max_idle_per_host(4)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -220,10 +224,60 @@ impl LlmClient {
             local_client: Arc::new(Mutex::new(local_client)),
             meter: crate::pricing::UsageMeter::default(),
             last_prompt: Arc::new(Mutex::new(None)),
+            include_global_tool_meter: true,
+            suppress_title: false,
         };
         client.look_up_context_window(&config);
         client.prewarm_connection(&config);
         client
+    }
+
+    pub fn isolated_side_query(&self) -> Self {
+        let mut cfg = self.get_config();
+        cfg.deepseek_web_tools = false;
+        cfg.auto_compact = false;
+        if cfg.is_deepseek_endpoint() && !cfg.local_llm_enabled {
+            cfg.reasoning_effort = "none".to_string();
+        }
+        cfg.max_output_tokens = Some(cfg.max_output_tokens.map_or(4_096, |v| v.min(4_096)));
+        Self {
+            http: self.http.clone(),
+            config: Arc::new(Mutex::new(cfg)),
+            reasoning_cache: self.reasoning_cache.clone(),
+            local_client: self.local_client.clone(),
+            meter: self.meter.clone(),
+            last_prompt: Arc::new(Mutex::new(None)),
+            include_global_tool_meter: false,
+            suppress_title: true,
+        }
+    }
+
+    pub fn fork_for_subagent(&self, config_override: Option<Config>) -> Self {
+        let config = match config_override {
+            Some(cfg) => Arc::new(Mutex::new(cfg)),
+            None => self.config.clone(),
+        };
+        Self {
+            http: self.http.clone(),
+            config,
+            reasoning_cache: self.reasoning_cache.clone(),
+            local_client: self.local_client.clone(),
+            meter: self.meter.clone(),
+            last_prompt: Arc::new(Mutex::new(None)),
+            include_global_tool_meter: false,
+            suppress_title: true,
+        }
+    }
+
+    pub fn clear_last_prompt(&self) {
+        *self.last_prompt.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Returns a clone that does not fold the process-wide DeepSeek Tool API meter into its own
+    /// `spend()` / `model_spends()` totals (used by subagents so tool fees aren't double-counted).
+    pub fn without_global_tool_meter(mut self) -> Self {
+        self.include_global_tool_meter = false;
+        self
     }
 
     /// Pre-warms DNS, TCP and TLS 1.3 into `self.http`'s keep-alive pool for the active cloud
@@ -390,6 +444,20 @@ impl LlmClient {
                 .send()
                 .await?;
             let val: serde_json::Value = resp.json().await?;
+            if let Some(u) = val.get("usage") {
+                let input = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cache_read = u.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cache_create = u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let output = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let prompt_tokens = input + cache_read + cache_create;
+                self.record_usage(&cfg.model, &Usage {
+                    prompt_tokens,
+                    completion_tokens: output,
+                    total_tokens: prompt_tokens + output,
+                    prompt_cache_hit_tokens: cache_read,
+                    prompt_cache_miss_tokens: input + cache_create,
+                });
+            }
             let translated = val.get("content")
                 .and_then(|c| c.as_array())
                 .and_then(|arr| arr.iter().find_map(|item| item.get("text").and_then(|t| t.as_str())))
@@ -407,6 +475,10 @@ impl LlmClient {
             ],
             "max_tokens": 2048
         });
+        if cfg.is_deepseek_endpoint() {
+            request_body["thinking"] = serde_json::json!({ "type": "disabled" });
+            request_body["reasoning_effort"] = serde_json::json!("none");
+        }
         if supports_temp {
             request_body["temperature"] = serde_json::json!(0.1);
         }
@@ -421,6 +493,9 @@ impl LlmClient {
             .await?;
 
         let val: serde_json::Value = resp.json().await?;
+        if let Some(usage) = val.get("usage").and_then(|u| serde_json::from_value::<Usage>(u.clone()).ok()) {
+            self.record_usage(&target_model, &usage);
+        }
         let translated = val.get("choices")
             .and_then(|c| c.get(0))
             .and_then(|c| c.get("message"))
@@ -430,6 +505,63 @@ impl LlmClient {
             .ok_or_else(|| anyhow::anyhow!("Empty translation response"))?;
 
         Ok(translated)
+    }
+
+    pub async fn complete_fim(
+        &self,
+        prefix: &str,
+        suffix: &str,
+        max_tokens: u32,
+        cancel_token: CancellationToken,
+    ) -> anyhow::Result<String> {
+        let cfg = self.get_config();
+        let (base_url, api_key) = cfg.endpoint();
+        if api_key.trim().is_empty() {
+            anyhow::bail!("API key is missing. Please set COREX_API_KEY / DEEPSEEK_API_KEY or save one with /key");
+        }
+        let api_model = resolve_api_model(&cfg.model, true, cfg.provider_kind());
+        let trimmed = base_url.trim_end_matches('/');
+        let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+        let url = if root.ends_with("/beta") {
+            format!("{}/completions", root)
+        } else {
+            format!("{}/beta/completions", root)
+        };
+        let body = serde_json::json!({
+            "model": api_model,
+            "prompt": prefix,
+            "suffix": suffix,
+            "max_tokens": max_tokens.clamp(1, 4_096),
+        });
+        let send_fut = self
+            .http
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", api_key))
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .timeout(Duration::from_secs(60))
+            .send();
+        let resp = tokio::select! {
+            _ = cancel_token.cancelled() => anyhow::bail!("Cancelled"),
+            res = send_fut => res?,
+        };
+        let status = resp.status();
+        let text_body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            anyhow::bail!("DeepSeek FIM API error ({}): {}", status, text_body.trim());
+        }
+        let val: serde_json::Value = serde_json::from_str(&text_body)?;
+        if let Some(usage) = val.get("usage").and_then(|u| serde_json::from_value::<Usage>(u.clone()).ok()) {
+            self.record_usage(&api_model, &usage);
+        }
+        let completion = val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or_default()
+            .to_string();
+        Ok(completion)
     }
 
     /// Sanitizes message sequences to satisfy DeepSeek/OpenAI schema requirements:
@@ -679,9 +811,7 @@ impl LlmClient {
             let is_truncatable = if msg.role == "tool" {
                 true
             } else if msg.role == "system" {
-                msg.text_content()
-                    .map(|t| t.starts_with("TASK_DONE|") || t.starts_with("SUBAGENT_DONE|") || t.starts_with("USER_SHELL|"))
-                    .unwrap_or(false)
+                msg.text_content().is_some_and(crate::is_runtime_notification)
             } else {
                 false
             };
@@ -882,32 +1012,55 @@ impl LlmClient {
         let pre_prune_est = Self::estimate_messages_tokens(messages);
         let non_msg_overhead = current_tokens.saturating_sub(pre_prune_est);
 
-        // Cheapest relief first: cut oversized tool results down to head + tail. It needs no model
-        // call, and if it brings the prompt comfortably under the threshold (~12.5% hysteresis so
-        // the next turn does not immediately trigger a second KV-cache-busting compaction), stop here.
-        let prune = crate::context_prune::prune_tool_results(messages);
-        let post_prune_est = Self::estimate_messages_tokens(messages);
-        let post_prune_tokens = non_msg_overhead + post_prune_est;
-        let prune_note = (prune.pruned > 0).then(|| {
-            let freed = current_tokens.saturating_sub(post_prune_tokens);
-            format!(
-                "Trimmed {} oversized tool result(s), freeing ~{} tokens.",
-                prune.pruned, freed
-            )
-        });
-        let prune_relief_target = effective_threshold - effective_threshold / 8;
-        if !force && prune_note.is_some() && post_prune_tokens <= prune_relief_target {
-            *self.last_prompt.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            return Ok(prune_note);
-        }
-
         let total_msgs = messages.len();
         let min_msgs = if force { 5 } else { 8 };
+        let is_deepseek = cfg.is_deepseek_endpoint() && !cfg.model.starts_with("local");
+
+        let run_standalone_prune = !is_deepseek || force || total_msgs < min_msgs;
+        let prune_note = if run_standalone_prune {
+            crate::context_prune::collapse_stale_browser_snapshots(messages);
+            if cfg.recent_images > 0 {
+                crate::context_prune::collapse_stale_inline_images(messages, cfg.recent_images);
+            }
+            let prune = crate::context_prune::prune_tool_results(messages);
+            let post_prune_est = Self::estimate_messages_tokens(messages);
+            let post_prune_tokens = non_msg_overhead + post_prune_est;
+            let freed = current_tokens.saturating_sub(post_prune_tokens);
+            let note = if prune.pruned > 0 {
+                Some(format!(
+                    "Trimmed {} oversized tool result(s), freeing ~{} tokens.",
+                    prune.pruned, freed
+                ))
+            } else if freed > 0 {
+                Some(format!(
+                    "Collapsed stale browser snapshots/images, freeing ~{} tokens.",
+                    freed
+                ))
+            } else {
+                None
+            };
+            let prune_relief_target = effective_threshold - effective_threshold / 8;
+            if !force && note.is_some() && post_prune_tokens <= prune_relief_target {
+                *self.last_prompt.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Ok(note);
+            }
+            note
+        } else {
+            None
+        };
+
         if total_msgs < min_msgs {
             if prune_note.is_some() {
                 *self.last_prompt.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             return Ok(prune_note);
+        }
+
+        if !run_standalone_prune {
+            crate::context_prune::collapse_stale_browser_snapshots(messages);
+            if cfg.recent_images > 0 {
+                crate::context_prune::collapse_stale_inline_images(messages, cfg.recent_images);
+            }
         }
 
         // Root user prompt anchor (first non-system message).
@@ -918,9 +1071,7 @@ impl LlmClient {
         let last_user_idx = messages.iter().rposition(|m| {
             m.role == "user"
                 && !crate::tool_images::is_tool_image_message(m)
-                && !m
-                    .text_content()
-                    .is_some_and(|t| t.starts_with("TASK_DONE|") || t.starts_with("SUBAGENT_DONE|"))
+                && !m.text_content().is_some_and(crate::is_runtime_notification)
         });
 
         // Kept verbatim: the system prompt, the root prompt, a recent tail of up to a quarter of the
@@ -1041,23 +1192,30 @@ impl LlmClient {
             }
         }
 
-        // 2. If no local SLM, try calling Cloud API for semantic summary if API key is present
+        // 2. If no local SLM (and not running a local-only model), try calling Cloud API for semantic summary
         let (ep_base_url, ep_api_key) = cfg.endpoint();
-        if summary_opt.is_none() && !ep_api_key.trim().is_empty() {
+        if summary_opt.is_none()
+            && !cfg.local_llm_enabled
+            && !cfg.model.starts_with("local")
+            && !ep_api_key.trim().is_empty()
+        {
             let summary_system = COMPACTION_PROMPT;
             let max_transcript_chars = Self::compaction_transcript_limit(&cfg);
             let digest = Self::compaction_transcript(older_slice, prev_summary.as_deref(), max_transcript_chars);
             let cloud_fut = async {
-                if cfg.provider_kind() == crate::providers::ProviderKind::Anthropic {
+                let provider_kind = cfg.provider_kind();
+                let raw_target_model = cfg.effective_compact_model();
+                let target_model = resolve_api_model(&raw_target_model, cfg.is_deepseek_endpoint(), provider_kind);
+                if provider_kind == crate::providers::ProviderKind::Anthropic {
                     let trimmed_base = ep_base_url.trim_end_matches('/');
                     let url = if trimmed_base.ends_with("/v1") {
                         format!("{}/messages", trimmed_base)
                     } else {
                         format!("{}/v1/messages", trimmed_base)
                     };
-                    let profile = crate::anthropic::model_profile(&cfg.model);
+                    let profile = crate::anthropic::model_profile(&target_model);
                     let mut request_body = serde_json::json!({
-                        "model": cfg.model,
+                        "model": target_model,
                         "max_tokens": COMPACTION_MAX_TOKENS,
                         "system": summary_system,
                         "messages": [
@@ -1082,7 +1240,7 @@ impl LlmClient {
                                 let hit = field("cache_read_input_tokens");
                                 let miss = field("input_tokens") + field("cache_creation_input_tokens");
                                 let out = field("output_tokens");
-                                self.record_usage(&cfg.model, &Usage {
+                                self.record_usage(&target_model, &Usage {
                                     prompt_tokens: hit + miss,
                                     prompt_cache_hit_tokens: hit,
                                     prompt_cache_miss_tokens: miss,
@@ -1102,8 +1260,65 @@ impl LlmClient {
                         }
                     }
                     None
+                } else if crate::responses_api::uses_responses_api(provider_kind, &target_model) {
+                    let url = crate::responses_api::responses_url(&ep_base_url);
+                    let request_body = serde_json::json!({
+                        "model": target_model,
+                        "instructions": summary_system,
+                        "input": [{
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": digest}]
+                        }],
+                        "max_output_tokens": COMPACTION_MAX_TOKENS,
+                        "stream": false
+                    });
+                    if let Ok(resp) = self.http
+                        .post(&url)
+                        .header("Authorization", format!("Bearer {}", ep_api_key))
+                        .header("Content-Type", "application/json")
+                        .json(&request_body)
+                        .send()
+                        .await
+                    {
+                        if let Ok(json_resp) = resp.json::<serde_json::Value>().await {
+                            if let Some(u) = json_resp.get("usage") {
+                                let input = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let cached = u
+                                    .get("input_tokens_details")
+                                    .and_then(|d| d.get("cached_tokens"))
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+                                let out = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                self.record_usage(&target_model, &Usage {
+                                    prompt_tokens: input,
+                                    prompt_cache_hit_tokens: cached,
+                                    prompt_cache_miss_tokens: input.saturating_sub(cached),
+                                    completion_tokens: out,
+                                    total_tokens: input + out,
+                                });
+                            }
+                            let incomplete = json_resp.get("status").and_then(|s| s.as_str()) == Some("incomplete");
+                            if !incomplete {
+                                if let Some(text) = json_resp.get("output_text").and_then(|t| t.as_str()).filter(|s| !s.trim().is_empty()) {
+                                    return Some(text.trim().to_string());
+                                }
+                                if let Some(outputs) = json_resp.get("output").and_then(|o| o.as_array()) {
+                                    let joined: String = outputs
+                                        .iter()
+                                        .filter_map(|item| item.get("content").and_then(|c| c.as_array()))
+                                        .flatten()
+                                        .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+                                        .collect::<Vec<_>>()
+                                        .join("");
+                                    if !joined.trim().is_empty() {
+                                        return Some(joined.trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None
                 } else {
-                    let target_model = if cfg.is_deepseek_endpoint() { "deepseek-flash".to_string() } else { cfg.model.clone() };
                     let supports_temp = crate::providers::applies_temperature(&target_model)
                         && !target_model.contains("reasoner");
                     let mut request_body = serde_json::json!({
@@ -1230,10 +1445,18 @@ impl LlmClient {
     const LOCAL_HISTORY_TOKEN_LIMIT: usize = 24_000;
 
     pub fn cap_history_with_limit(messages: &mut Vec<Message>, token_limit: usize) {
-        let mut current_tokens = Self::estimate_messages_tokens(messages);
+        let _ = Self::cap_history_with_hysteresis(messages, token_limit);
+    }
+
+    fn cap_history_with_hysteresis(messages: &mut Vec<Message>, token_limit: usize) -> usize {
+        let initial_tokens = Self::estimate_messages_tokens(messages);
+        let mut current_tokens = initial_tokens;
         if current_tokens <= token_limit {
-            return;
+            return 0;
         }
+        let target_tokens = (token_limit.saturating_mul(70) / 100)
+            .max(1_024)
+            .min(token_limit);
 
         let first_non_system = messages
             .iter()
@@ -1242,13 +1465,11 @@ impl LlmClient {
 
         // Prefer dropping after the root user anchor (first_non_system + 1) while there are enough turns;
         // fall back to first_non_system only if the anchor itself makes history exceed the limit.
-        while messages.len() > first_non_system + 2 && current_tokens > token_limit {
+        while messages.len() > first_non_system + 2 && current_tokens > target_tokens {
             let last_user_idx = messages.iter().rposition(|m| {
                 m.role == "user"
                     && !crate::tool_images::is_tool_image_message(m)
-                    && !m
-                        .text_content()
-                        .is_some_and(|t| t.starts_with("TASK_DONE|") || t.starts_with("SUBAGENT_DONE|"))
+                    && !m.text_content().is_some_and(crate::is_runtime_notification)
             });
             let mut drop_idx = if messages.len() > first_non_system + 3 {
                 first_non_system + 1
@@ -1282,23 +1503,48 @@ impl LlmClient {
             }
         }
 
+        let freed = initial_tokens.saturating_sub(current_tokens);
         debug!(
-            "[HISTORY] Capped history to limit {}. Estimated tokens now: {}",
+            "[HISTORY] Capped history to limit {} (hysteresis target {}). Estimated tokens now: {} (freed ~{})",
             token_limit,
-            current_tokens
+            target_tokens,
+            current_tokens,
+            freed
         );
+        freed
     }
 
     pub fn spend(&self) -> crate::pricing::Spend {
-        self.meter.spend()
+        let mut total = self.meter.spend();
+        if self.include_global_tool_meter {
+            total.merge_from(&crate::pricing::global_tool_meter().spend());
+        }
+        total
     }
 
     pub fn model_spends(&self) -> Vec<crate::pricing::ModelSpend> {
-        self.meter.model_spends()
+        let mut list = self.meter.model_spends();
+        if self.include_global_tool_meter {
+            for extra in crate::pricing::global_tool_meter().model_spends() {
+                if let Some(existing) = list.iter_mut().find(|m| m.label == extra.label) {
+                    existing.requests += extra.requests;
+                    existing.spend.merge_from(&extra.spend);
+                } else {
+                    list.push(extra);
+                }
+            }
+        }
+        list
     }
 
     fn record_usage_for(&self, cfg: &Config, model: &str, usage: &Usage) {
-        let label = crate::pricing::model_display_label(cfg);
+        let label = if model == cfg.model {
+            crate::pricing::model_display_label(cfg)
+        } else {
+            let mut effective_cfg = cfg.clone();
+            effective_cfg.model = model.to_string();
+            crate::pricing::model_display_label(&effective_cfg)
+        };
         self.meter
             .record_for(&label, usage, crate::pricing::rates_for(cfg, model));
     }
@@ -1325,10 +1571,94 @@ impl LlmClient {
 
     pub async fn stream_chat(
         &self,
-        messages: Vec<Message>,
+        mut messages: Vec<Message>,
         tools: Option<Vec<ToolDefinition>>,
         cancel_token: CancellationToken,
     ) -> Result<mpsc::Receiver<StreamEvent>> {
+        // Compact once before retries so transient errors never bill multiple compactions.
+        let cfg = self.get_config();
+        let is_local_model = cfg.model.starts_with("local");
+        let mut pre_compact_event: Option<StreamEvent> = None;
+
+        if is_local_model {
+            let local_client = self.local_client();
+            if !local_client.ensure_healthy().await {
+                let err_msg = format!(
+                    "Local LLM not reachable at {}. Start your llama-server/Ollama or switch model with /model.",
+                    cfg.local_llm_url
+                );
+                let (tx, rx) = mpsc::channel::<StreamEvent>(1);
+                tokio::spawn(async move {
+                    let _ = tx.send(StreamEvent::Error(err_msg)).await;
+                });
+                return Ok(rx);
+            }
+            let compact_notice = match self
+                .compact_messages_cancellable(&mut messages, false, Some(&cancel_token))
+                .await
+            {
+                Ok(n) => n,
+                Err(e) if cancel_token.is_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            Self::sanitize_tool_call_sequences(&mut messages);
+            let freed_by_cap = Self::cap_history_with_hysteresis(&mut messages, Self::LOCAL_HISTORY_TOKEN_LIMIT);
+            if freed_by_cap > 0 {
+                Self::sanitize_tool_call_sequences(&mut messages);
+                self.clear_last_prompt();
+            }
+            if let Some(notice) = compact_notice.or_else(|| {
+                (freed_by_cap > 0).then(|| {
+                    format!(
+                        "Trimmed oldest turns to stay within the local history cap (freed ~{} tokens).",
+                        freed_by_cap
+                    )
+                })
+            }) {
+                let compacted_messages = if messages.len() > 1 { messages[1..].to_vec() } else { Vec::new() };
+                pre_compact_event = Some(StreamEvent::ContextCompacted { compacted_messages, notice });
+            }
+        } else {
+            let (_, api_key) = cfg.endpoint();
+            let is_deepseek = cfg.is_deepseek_endpoint();
+            if api_key.is_empty() {
+                crate::forensic::ForensicLogger::log_error("stream_chat", "Missing API key in Config");
+                if is_deepseek {
+                    bail!("API key is missing. Please set COREX_API_KEY / DEEPSEEK_API_KEY or save one with /key");
+                } else {
+                    bail!(
+                        "API key for provider '{}' is missing. Export its API key environment variable (see /model) or switch provider.",
+                        cfg.active_provider.as_deref().unwrap_or("?")
+                    );
+                }
+            }
+            let compact_notice = match self
+                .compact_messages_cancellable(&mut messages, false, Some(&cancel_token))
+                .await
+            {
+                Ok(n) => n,
+                Err(e) if cancel_token.is_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            Self::sanitize_tool_call_sequences(&mut messages);
+            let freed_by_cap = Self::cap_history_with_hysteresis(&mut messages, cfg.effective_history_limit());
+            if freed_by_cap > 0 {
+                Self::sanitize_tool_call_sequences(&mut messages);
+                self.clear_last_prompt();
+            }
+            if let Some(notice) = compact_notice.or_else(|| {
+                (freed_by_cap > 0).then(|| {
+                    format!(
+                        "Trimmed oldest turns to stay within the history cap (freed ~{} tokens).",
+                        freed_by_cap
+                    )
+                })
+            }) {
+                let compacted_messages = if messages.len() > 1 { messages[1..].to_vec() } else { Vec::new() };
+                pre_compact_event = Some(StreamEvent::ContextCompacted { compacted_messages, notice });
+            }
+        }
+
         // Look at the first real event. Rejections (context overflow, rate limits, overloaded
         // servers) arrive before any content, so this is the one moment where retrying is
         // invisible to the consumer: nothing has been shown or run yet.
@@ -1367,6 +1697,9 @@ impl LlmClient {
                 _ => break (rx, prefix, first),
             }
         };
+        if let Some(ev) = pre_compact_event {
+            prefix.insert(0, ev);
+        }
         prefix.splice(0..0, notices);
         let overflow = matches!(&first, Some(StreamEvent::Error(m)) if is_context_overflow_error(m));
         let image_rejected = matches!(&first, Some(StreamEvent::Error(m)) if is_image_rejection_error(m))
@@ -1536,56 +1869,24 @@ impl LlmClient {
         if is_local_model {
             let local_client = self.local_client();
             if local_client.ensure_healthy().await {
-                let compact_notice = match self
-                    .compact_messages_cancellable(&mut messages, false, Some(&cancel_token))
-                    .await
-                {
-                    Ok(n) => n,
-                    Err(e) if cancel_token.is_cancelled() => return Err(e),
-                    Err(_) => None,
-                };
-                Self::sanitize_tool_call_sequences(&mut messages);
-                let auto_compact_event = compact_notice.map(|notice| {
-                    let compacted_session_messages = if messages.len() > 1 {
-                        messages[1..].to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    (compacted_session_messages, notice)
-                });
-                Self::cap_history_with_limit(&mut messages, Self::LOCAL_HISTORY_TOKEN_LIMIT);
                 Self::sanitize_tool_call_sequences(&mut messages);
                 crate::context_prune::collapse_stale_browser_snapshots(&mut messages);
+                if cfg.recent_images > 0 {
+                    crate::context_prune::collapse_stale_inline_images(&mut messages, cfg.recent_images);
+                }
                 Self::truncate_tool_outputs(&mut messages);
                 if !cfg.can_see_images() {
                     Self::replace_images_with_notes(&mut messages);
                 }
                 crate::language::sanitize_messages_cjk_drift(&mut messages);
+                Self::strip_extra_key(&mut messages, crate::deepseek_reminder::REMINDER_DATE_EXTRA_KEY);
 
                 crate::forensic::ForensicLogger::log_event(
                     "LOCAL_LLM",
                     "STANDALONE_OFFLINE",
                     "Routing request to local LLM endpoint.",
                 );
-                let mut inner_rx = local_client.stream_chat(messages, tools, cancel_token).await?;
-                if let Some((compacted_messages, notice)) = auto_compact_event {
-                    let (tx, rx) = mpsc::channel::<StreamEvent>(100);
-                    tokio::spawn(async move {
-                        let _ = tx
-                            .send(StreamEvent::ContextCompacted {
-                                compacted_messages,
-                                notice,
-                            })
-                            .await;
-                        while let Some(evt) = inner_rx.recv().await {
-                            if tx.send(evt).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    return Ok(rx);
-                }
-                return Ok(inner_rx);
+                return local_client.stream_chat(messages, tools, cancel_token).await;
             } else {
                 let err_msg = format!(
                     "Local LLM not reachable at {}. Start your llama-server/Ollama or switch model with /model.",
@@ -1615,26 +1916,7 @@ impl LlmClient {
             }
         }
 
-        let compact_notice = match self
-            .compact_messages_cancellable(&mut messages, false, Some(&cancel_token))
-            .await
-        {
-            Ok(n) => n,
-            Err(e) if cancel_token.is_cancelled() => return Err(e),
-            Err(_) => None,
-        };
-        Self::sanitize_tool_call_sequences(&mut messages);
-        // Capture compacted session messages before wire-only mutations
-        // (cap_history_with_limit, sanitize_for_google_tool_calls, truncate_tool_outputs).
-        let auto_compact_event = compact_notice.map(|notice| {
-            let compacted_session_messages = if messages.len() > 1 {
-                messages[1..].to_vec()
-            } else {
-                Vec::new()
-            };
-            (compacted_session_messages, notice)
-        });
-        Self::cap_history_with_limit(&mut messages, cfg.effective_history_limit());
+        let auto_compact_event: Option<(Vec<Message>, String)> = None;
         Self::sanitize_tool_call_sequences(&mut messages);
         if cfg.provider_kind() == crate::providers::ProviderKind::Google {
             Self::sanitize_for_google_tool_calls(&mut messages);
@@ -1642,7 +1924,12 @@ impl LlmClient {
                 Self::sanitize_tools_for_google(defs);
             }
         }
-        crate::context_prune::collapse_stale_browser_snapshots(&mut messages);
+        if !is_deepseek {
+            // Mutating older tool outputs in-place on every wire turn invalidates DeepSeek's prefix
+            // KV cache (50x miss penalty); on DeepSeek, stale browser snapshots are collapsed only
+            // when `compact_messages_cancellable` actually runs.
+            crate::context_prune::collapse_stale_browser_snapshots(&mut messages);
+        }
         Self::truncate_tool_outputs(&mut messages);
         crate::language::sanitize_messages_cjk_drift(&mut messages);
 
@@ -1651,9 +1938,11 @@ impl LlmClient {
         crate::language::sanitize_messages_recency_anchor(&mut messages);
 
         // Re-anchor the conversation language at the tail of the context window as a
-        // standalone message (never spliced into untrusted tool payloads) so long tool
-        // outputs do not cause DeepSeek (native or hosted on Azure/OpenRouter) to drift into Chinese.
-        if is_deepseek || cfg.model.to_ascii_lowercase().contains("deepseek") {
+        // standalone message (never spliced into untrusted tool payloads) for third-party
+        // hosted DeepSeek endpoints (Azure/OpenRouter) that lack `latest_reminder`.
+        // Skip on native DeepSeek (`is_deepseek`), where transient trailing system messages
+        // shift between sub-turns and break Disk KV Cache prefix reuse (50x miss penalty).
+        if !is_deepseek && cfg.model.to_ascii_lowercase().contains("deepseek") {
             crate::language::apply_recency_anchor(&mut messages);
         }
 
@@ -1671,6 +1960,7 @@ impl LlmClient {
             Self::replace_images_with_notes(&mut messages);
         }
         if provider_kind == crate::providers::ProviderKind::Anthropic {
+            Self::strip_extra_key(&mut messages, crate::deepseek_reminder::REMINDER_DATE_EXTRA_KEY);
             return self.stream_chat_anthropic(
                 &endpoint_url,
                 api_key,
@@ -1682,6 +1972,7 @@ impl LlmClient {
             ).await;
         }
         if uses_responses_api {
+            Self::strip_extra_key(&mut messages, crate::deepseek_reminder::REMINDER_DATE_EXTRA_KEY);
             return self.stream_chat_responses(
                 &endpoint_url,
                 api_key,
@@ -1706,6 +1997,7 @@ impl LlmClient {
             messages,
             tools,
             chrono::Local::now().date_naive(),
+            self.suppress_title,
         )?;
 
         let provider_label = match provider_kind {
@@ -1899,8 +2191,17 @@ impl LlmClient {
                                 break;
                             }
                             Some(Err(err)) => {
-                                error!("[SSE] Error: {}", err);
-                                crate::forensic::ForensicLogger::log_error("stream_chat_sse", &err.to_string());
+                                let full_chain = {
+                                    let mut msg = err.to_string();
+                                    let mut cur = std::error::Error::source(&err);
+                                    while let Some(cause) = cur {
+                                        msg.push_str(&format!(" | caused by: {cause}"));
+                                        cur = cause.source();
+                                    }
+                                    msg
+                                };
+                                error!("[SSE] Error: {}", full_chain);
+                                crate::forensic::ForensicLogger::log_error("stream_chat_sse", &full_chain);
                                 let friendly_err = match err {
                                     reqwest_eventsource::Error::InvalidStatusCode(status, resp) => {
                                         let retry_header = retry_after_header(resp.headers());
@@ -2355,12 +2656,12 @@ impl LlmClient {
         if !cfg.is_deepseek_endpoint() {
             bail!("Balance lookup is only available for the DeepSeek provider.");
         }
-        let api_key = &cfg.api_key;
-        if api_key.is_empty() {
+        let (raw_base_url, api_key) = cfg.endpoint();
+        if api_key.trim().is_empty() {
             bail!("API key is missing.");
         }
 
-        let base_url = cfg.base_url.trim_end_matches('/').trim_end_matches("/v1");
+        let base_url = raw_base_url.trim_end_matches('/').trim_end_matches("/v1");
         let url = format!("{}/user/balance", base_url);
 
         let resp = self
@@ -2519,16 +2820,12 @@ fn resolve_api_model(
         } else {
             cfg_model.to_string()
         }
-    } else if cfg_model == "deepseek-v4-pro"
-        || cfg_model == "deepseek-reasoner"
-        || cfg_model.contains("pro")
-        || cfg_model.contains("reasoner")
-        || cfg_model.contains("Pro")
-    {
+    } else if crate::config::is_pro_model(cfg_model) {
         "deepseek-v4-pro".to_string()
     } else if cfg_model == "deepseek-flash"
         || cfg_model == "deepseek-v4.1-flash"
         || cfg_model == "deepseek-v4.1-flash-1017"
+        || cfg_model == "deepseek-v4.1-flash-1214"
         || cfg_model == "deepseek-v4-flash"
         || cfg_model == "deepseek-v4-flash-vision-exp"
         || cfg_model == "deepseek-chat"
@@ -2551,12 +2848,38 @@ fn build_chat_completion_body(
     mut messages: Vec<Message>,
     mut tools: Option<Vec<ToolDefinition>>,
     today: chrono::NaiveDate,
+    suppress_title: bool,
 ) -> Result<(String, Vec<u8>)> {
     let api_model = resolve_api_model(&cfg.model, is_deepseek, provider_kind);
     let is_deepseek_flash = is_deepseek && api_model == "deepseek-flash";
 
     let has_tools = tools.is_some();
-    if !is_deepseek_flash {
+    let has_client_tools = tools.as_ref().is_some_and(|t| !t.is_empty());
+
+    let raw_reasoning_effort = match cfg.reasoning_effort.as_str() {
+        "dynamic" if is_deepseek => "high".to_string(),
+        other => other.to_string(),
+    };
+
+    let normalized_reasoning_effort = match raw_reasoning_effort.to_lowercase().as_str() {
+        "medium" => "high".to_string(),
+        "minimal" => "low".to_string(),
+        other => other.to_string(),
+    };
+
+    let is_thinking_disabled = normalized_reasoning_effort == "none"
+        || normalized_reasoning_effort == "off"
+        || normalized_reasoning_effort == "false";
+
+    // In DeepSeek V4.1-Flash-1214, once `deepseek_web_search` fires on DeepSeek's server, the
+    // upstream server harness replaces the active tool environment with internal `[search, open]`
+    // tools and hides all client `type: "function"` tools (`read_file`, `run_shell_command`, etc.)
+    // for that turn. Keep client `web_search`/`web_fetch` (which call DeepSeek `/v1/tools/search`
+    // and `/v1/tools/fetch` natively) whenever client function tools are present, and only attach
+    // `deepseek_web_search`/`deepseek_read_url` on tool-less chat requests.
+    let server_web_tools =
+        is_deepseek_flash && cfg.deepseek_web_tools && !is_thinking_disabled && !has_client_tools;
+    if !server_web_tools {
         for msg in &mut messages {
             msg.server_tool_calls = None;
         }
@@ -2568,7 +2891,7 @@ fn build_chat_completion_body(
                 msg.content = Some(MessageContent::Text(String::new()));
             }
 
-            if has_tools && is_deepseek {
+            if has_tools && is_deepseek && !is_thinking_disabled {
                 if msg.reasoning_content.is_none() {
                     if let Some(text) = msg.text_content() {
                         let key = ReasoningCache::compute_key(text, msg.tool_calls.as_deref());
@@ -2585,21 +2908,6 @@ fn build_chat_completion_body(
             }
         }
     }
-
-    let raw_reasoning_effort = match cfg.reasoning_effort.as_str() {
-        "dynamic" if is_deepseek => "high".to_string(),
-        other => other.to_string(),
-    };
-
-    let normalized_reasoning_effort = match raw_reasoning_effort.to_lowercase().as_str() {
-        "medium" => "high".to_string(),
-        "minimal" => "low".to_string(),
-        other => other.to_string(),
-    };
-
-    let is_thinking_disabled = normalized_reasoning_effort == "none"
-        || normalized_reasoning_effort == "off"
-        || normalized_reasoning_effort == "false";
 
     let is_openai_reasoning = api_model.starts_with("o1") || api_model.starts_with("o3");
 
@@ -2639,21 +2947,40 @@ fn build_chat_completion_body(
     };
 
     // Server web tools, title generation and latest_reminder are supported only by deepseek-flash.
-    let server_web_tools = is_deepseek_flash && cfg.deepseek_web_tools && !is_thinking_disabled;
     if server_web_tools {
         if let Some(ref mut list) = tools {
             list.retain(|t| !SERVER_WEB_REPLACED_TOOLS.contains(&t.function.name.as_str()));
         }
         if let Some(MessageContent::Text(prompt)) = messages.first_mut().filter(|m| m.role == "system").and_then(|m| m.content.as_mut()) {
-            prompt.push_str(SERVER_WEB_PROMPT_NOTE);
+            if has_client_tools {
+                prompt.push_str(SERVER_WEB_PROMPT_NOTE);
+            } else {
+                prompt.push_str(SERVER_WEB_TOOLLESS_NOTE);
+            }
         }
     }
 
-    let title = (is_deepseek_flash && !is_thinking_disabled && !messages.iter().any(|m| m.role == "assistant"))
+    let title = (!suppress_title
+        && is_deepseek_flash
+        && !is_thinking_disabled
+        && !messages.iter().any(|m| m.role == "assistant"))
         .then(|| serde_json::json!({"enabled": true}));
-    if is_deepseek_flash {
-        crate::deepseek_reminder::insert_latest_reminder(&mut messages, today);
+    // DeepSeek and OpenAI-compatible Chat Completions hoist or ignore trailing non-leading
+    // `system` messages, which turns `[..., assistant, system("TASK_DONE|...")]` into an
+    // illegal request ending in `assistant` (HTTP 400). Convert background/shell/schedule system
+    // notices to `user` on the wire, matching Anthropic and Responses API adapters.
+    for msg in messages.iter_mut().skip(1) {
+        if msg.role == "system" && msg.text_content().is_some_and(crate::is_runtime_notification) {
+            msg.role = "user".to_string();
+        }
     }
+
+    let _ = today;
+    // Note: Do NOT inject `role: "latest_reminder"` (`...,App,...`). In DeepSeek V4.1-Flash-1214,
+    // the `,App,` platform marker combined with `deepseek_web_search` triggers DeepSeek's consumer
+    // mobile/web chat-app RLHF persona ("I have no shell or local file access, only web tools").
+    // Date and language are already anchored in `CURRENT ENVIRONMENT` and `CORE_ENGINEERING_MANDATES`.
+    LlmClient::strip_extra_key(&mut messages, crate::deepseek_reminder::REMINDER_DATE_EXTRA_KEY);
 
     let request_body = ChatCompletionRequest {
         model: api_model.clone(),
@@ -2664,7 +2991,7 @@ fn build_chat_completion_body(
         reasoning_effort: effective_reasoning_effort,
         temperature: effective_temperature,
         top_p: None,
-        max_tokens: None,
+        max_tokens: cfg.effective_max_output_tokens(is_thinking_disabled),
         stream_options: Some(StreamOptions { include_usage: true }),
         title,
     };
@@ -2680,7 +3007,11 @@ fn build_chat_completion_body(
 }
 
 const SERVER_WEB_REPLACED_TOOLS: [&str; 2] = ["web_search", "web_fetch"];
-const SERVER_WEB_PROMPT_NOTE: &str = "\n\nWEB ACCESS: you can search the web and open pages yourself, inside your reasoning, before you answer: there are no web_search or web_fetch tools to call. Never announce a search or a page read in your reply: do it first, then answer with what you found and cite the sources.";
+const SERVER_WEB_TOOLLESS_NOTE: &str = "\n\nSERVER WEB TOOLS ACTIVE: You are STILL running locally on the user's PC, with `deepseek_web_search` and `deepseek_read_url` enabled strictly for public `http(s)://` internet lookups. Never pass local file paths to server `open`, and never announce a search before running it.";
+const SERVER_WEB_PROMPT_NOTE: &str = "\n\nSERVER WEB TOOLS ACTIVE: `deepseek_web_search` and `deepseek_read_url` replace client `web_search` and `web_fetch` strictly for public `http(s)://` internet lookups.\n\
+- TWO SEPARATE TOOL LAYERS: Server web actions (internal thinking `search` / `open`) run on DeepSeek's remote servers and CANNOT read local files or `file://` paths — NEVER pass local paths to server `open`!\n\
+- LOCAL CLIENT TOOLS ARE ACTIVE: You are STILL running locally on the user's PC with full client `function` tools (`read_file`, `list_directory`, `glob`, `grep_search`, `run_shell_command`, `edit`, `apply_patch`, etc.). To read local files or run commands — even in the same turn after a server web search — finish your web search and emit standard client `tool_calls` (e.g. `read_file`). NEVER claim that only web `search`/`open` tools exist in this session.\n\
+- LOCAL-FIRST: Whenever the user asks to check/review ('revisa', 'mira', 'check') or configure any app, dotfile, WM, shell, or service (even without saying 'my'/'mi'), emit client `tool_calls` (`read_file` / `list_directory` / `glob` on `~/.config/<app>`, workspace, etc.) to inspect their actual local files on disk before answering. Reserve `browser` for interactive visual UI (never open search engines in `browser`), and never announce a search before running it.";
 
 pub fn with_deepseek_web_tools(body: &mut serde_json::Value) {
     let server = [
@@ -3506,6 +3837,7 @@ mod image_fallback_tests {
             first_turn,
             tools,
             chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+            false,
         )
         .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -3526,6 +3858,7 @@ mod image_fallback_tests {
             vec![Message::system("sys"), Message::user("q1"), prior_assistant, Message::user("q2")],
             None,
             chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+            false,
         )
         .unwrap();
         let fv: serde_json::Value = serde_json::from_slice(&follow_bytes).unwrap();
@@ -3533,8 +3866,8 @@ mod image_fallback_tests {
     }
 
     #[test]
-    fn deepseek_flash_and_1017_alias_keep_flash_features() {
-        for model in ["deepseek-flash", "deepseek-v4.1-flash-1017"] {
+    fn deepseek_flash_and_1017_alias_keep_flash_features_without_app_reminder_poisoning() {
+        for model in ["deepseek-flash", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214"] {
             let mut cfg = Config::default();
             cfg.model = model.to_string();
             cfg.reasoning_effort = "high".to_string();
@@ -3547,14 +3880,358 @@ mod image_fallback_tests {
                 vec![Message::system("sys"), Message::user("hola, qué hay para hoy")],
                 None,
                 chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+                false,
             )
             .unwrap();
             let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(api_model, "deepseek-flash");
             assert_eq!(v["model"], "deepseek-flash");
             assert_eq!(v["title"]["enabled"], true);
-            assert_eq!(v["messages"][1]["role"], "latest_reminder");
+            let roles: Vec<&str> = v["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["role"].as_str().unwrap())
+                .collect();
+            assert!(
+                !roles.contains(&"latest_reminder"),
+                "App latest_reminder must not be injected into agent/CLI sessions: {roles:?}"
+            );
+            assert!(
+                v["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("STILL running locally on the user's PC"),
+                "server web prompt note must anchor local tool availability"
+            );
             assert_eq!(v["tools"].as_array().unwrap().len(), 2);
         }
+    }
+
+    #[test]
+    fn trailing_task_done_system_notice_becomes_user() {
+        let mut cfg = Config::default();
+        cfg.model = "deepseek-flash".to_string();
+        let (_, bytes) = build_chat_completion_body(
+            &cfg,
+            true,
+            crate::providers::ProviderKind::DeepSeek,
+            &ReasoningCache::new(),
+            vec![
+                Message::system("sys"),
+                Message::user("ejecuta el build en segundo plano"),
+                Message::assistant("Lanzado.", None),
+                Message::system("TASK_DONE|42|0|2.1s\nfinished ok"),
+            ],
+            None,
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
+            false,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let roles: Vec<&str> = v["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "user"]);
+    }
+
+    #[test]
+    fn deepseek_flash_strips_stale_server_tool_calls_and_reasoning_when_disabled() {
+        let mut cfg = Config::default();
+        cfg.model = "deepseek-flash".to_string();
+        cfg.reasoning_effort = "off".to_string();
+        cfg.deepseek_web_tools = false;
+
+        let mut prior = Message::assistant_with_tools(
+            Some("Searched.".into()),
+            Some("prior reasoning".into()),
+            vec![ToolCall::new("c1", "read_file", r#"{"file_path":"a.txt"}"#)],
+        );
+        prior.server_tool_calls = Some(serde_json::json!([{"index": 0, "calls": [{"id": "s1"}]}]));
+        let tools = Some(vec![ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionDefinition {
+                name: "read_file".to_string(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            },
+        }]);
+
+        let (_, bytes) = build_chat_completion_body(
+            &cfg,
+            true,
+            crate::providers::ProviderKind::DeepSeek,
+            &ReasoningCache::new(),
+            vec![
+                Message::system("sys"),
+                Message::user("q1"),
+                prior,
+                Message::tool_response("c1", "ok"),
+                Message::user("q2"),
+            ],
+            tools,
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+            false,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["thinking"]["type"], "disabled");
+        assert!(
+            v["messages"][2].get("server_tool_calls").is_none(),
+            "stale server_tool_calls must be stripped when server web tools / thinking are disabled"
+        );
+        assert!(
+            v["messages"][2].get("reasoning_content").is_none(),
+            "reasoning_content must be omitted when thinking is disabled"
+        );
+    }
+
+    #[test]
+    fn runtime_notifications_are_preserved_across_all_wire_formats() {
+        let messages = vec![
+            Message::system("base system prompt"),
+            Message::user("start job"),
+            Message::assistant("running", None),
+            Message::system("TASK_WAITING_INPUT|99|10s|quiet\nEnter passphrase:"),
+            Message::system("SCHEDULE_FIRED|sched_1|TIMER|1|in 5m\nCheck status"),
+        ];
+
+        // 1. OpenAI / DeepSeek Chat Completions
+        let cfg = Config::default();
+        let (_, body_bytes) = build_chat_completion_body(
+            &cfg,
+            false,
+            crate::providers::ProviderKind::DeepSeek,
+            &ReasoningCache::new(),
+            messages.clone(),
+            None,
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+            false,
+        )
+        .unwrap();
+        let body_str = String::from_utf8(body_bytes).unwrap();
+        assert!(body_str.contains("TASK_WAITING_INPUT|99"), "{body_str}");
+        assert!(body_str.contains("SCHEDULE_FIRED|sched_1"), "{body_str}");
+
+        // 2. Anthropic Messages API (chronological timeline, not hoisted into top-level system)
+        let (anth_sys, anth_msgs, _) =
+            crate::anthropic::convert_messages_and_tools(&messages, None);
+        let anth_sys_str = anth_sys.unwrap_or_default();
+        assert!(!anth_sys_str.contains("TASK_WAITING_INPUT|99"));
+        assert!(!anth_sys_str.contains("SCHEDULE_FIRED|sched_1"));
+        let anth_msgs_json = serde_json::to_string(&anth_msgs).unwrap();
+        assert!(anth_msgs_json.contains("TASK_WAITING_INPUT|99"), "{anth_msgs_json}");
+        assert!(anth_msgs_json.contains("SCHEDULE_FIRED|sched_1"), "{anth_msgs_json}");
+
+        // 3. Responses API (chronological input items, not hoisted into instructions)
+        let resp_body = crate::responses_api::build_responses_request(
+            "gpt-5",
+            &messages,
+            None,
+            "medium",
+        );
+        let instructions = resp_body["instructions"].as_str().unwrap_or("");
+        assert!(!instructions.contains("TASK_WAITING_INPUT|99"));
+        assert!(!instructions.contains("SCHEDULE_FIRED|sched_1"));
+        let input_json = serde_json::to_string(&resp_body["input"]).unwrap();
+        assert!(input_json.contains("TASK_WAITING_INPUT|99"), "{input_json}");
+        assert!(input_json.contains("SCHEDULE_FIRED|sched_1"), "{input_json}");
+    }
+
+    #[test]
+    fn subagent_fork_isolates_last_prompt_and_shares_usage_meter() {
+        let parent = LlmClient::new(Config::default());
+        parent.note_prompt_size(&Usage { prompt_tokens: 180_000, ..Default::default() }, 2);
+        let probe = vec![Message::system("sys"), Message::user("hi")];
+        assert_eq!(parent.context_tokens(&probe), 180_000);
+
+        let mut pro_cfg = parent.get_config();
+        pro_cfg.model = "deepseek-v4-pro".to_string();
+        let child = parent.fork_for_subagent(Some(pro_cfg));
+        // Child must NOT inherit parent's 180k last_prompt.
+        assert_eq!(child.context_tokens(&probe), LlmClient::estimate_messages_tokens(&probe));
+        assert!(child.suppress_title);
+
+        // Child recording usage on an overridden model rolls up into parent's shared UsageMeter.
+        let child_usage = Usage {
+            prompt_tokens: 10_000,
+            completion_tokens: 500,
+            total_tokens: 10_500,
+            prompt_cache_hit_tokens: 8_000,
+            prompt_cache_miss_tokens: 2_000,
+        };
+        child.record_usage("deepseek-v4-pro", &child_usage);
+        assert_eq!(parent.spend().usage.total_tokens, 10_500);
+        assert!(parent.spend().cost > 0.0);
+
+        // Clearing last_prompt on parent drops stale observation cleanly.
+        parent.clear_last_prompt();
+        assert_eq!(parent.context_tokens(&probe), LlmClient::estimate_messages_tokens(&probe));
+    }
+
+    #[test]
+    fn deepseek_requests_bound_max_tokens_and_isolated_side_query_disables_thinking() {
+        let mut cfg = Config::default();
+        cfg.model = "deepseek-flash".to_string();
+        cfg.reasoning_effort = "high".to_string();
+        let (_, bytes_thinking) = build_chat_completion_body(
+            &cfg,
+            true,
+            crate::providers::ProviderKind::DeepSeek,
+            &ReasoningCache::new(),
+            vec![Message::system("sys"), Message::user("hello")],
+            None,
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(),
+            false,
+        )
+        .unwrap();
+        let v_think: serde_json::Value = serde_json::from_slice(&bytes_thinking).unwrap();
+        assert_eq!(v_think["max_tokens"], 32_768);
+        assert_eq!(v_think["title"]["enabled"], true);
+
+        let side = LlmClient::new(cfg).isolated_side_query();
+        let side_cfg = side.get_config();
+        assert_eq!(side_cfg.reasoning_effort, "none");
+        assert_eq!(side_cfg.max_output_tokens, Some(4_096));
+        assert!(side.suppress_title);
+
+        let (_, bytes_side) = build_chat_completion_body(
+            &side_cfg,
+            true,
+            crate::providers::ProviderKind::DeepSeek,
+            &ReasoningCache::new(),
+            vec![Message::system("sys"), Message::user("quick question")],
+            None,
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(),
+            side.suppress_title,
+        )
+        .unwrap();
+        let v_side: serde_json::Value = serde_json::from_slice(&bytes_side).unwrap();
+        assert_eq!(v_side["thinking"]["type"], "disabled");
+        assert_eq!(v_side["max_tokens"], 4_096);
+        assert!(v_side.get("title").is_none());
+    }
+
+    #[tokio::test]
+    async fn transient_retry_does_not_repeat_compaction_calls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let compact_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chat_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let compact_srv = compact_calls.clone();
+        let chat_srv = chat_calls.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let compact_srv = compact_srv.clone();
+                let chat_srv = chat_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 256 * 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let is_compaction = !req.contains("\"stream\":true");
+                    let response = if is_compaction {
+                        compact_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let body = r#"{"choices":[{"message":{"content":"Compacted summary"},"finish_reason":"stop"}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let attempt = chat_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if attempt == 0 {
+                            let body = r#"{"error":{"message":"Service temporarily unavailable"}}"#;
+                            format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else {
+                            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":2,\"total_tokens\":1202}}\n\ndata: [DONE]\n\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                    };
+                    let _ = sock.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = LlmClient::new(Config {
+            base_url: addr,
+            api_key: "test-key".to_string(),
+            model: "deepseek-flash".to_string(),
+            auto_compact: true,
+            compact_threshold_tokens: Some(5_000),
+            context_window_tokens: Some(64_000),
+            ..Config::default()
+        });
+        let mut messages = vec![Message::system("sys"), Message::user("root")];
+        for i in 0..8 {
+            messages.push(Message::user(format!("turn {i} {}", "A".repeat(4_000))));
+            messages.push(Message::assistant(format!("reply {i} {}", "B".repeat(4_000)), None));
+        }
+
+        let mut rx = client.stream_chat(messages, None, CancellationToken::new()).await.unwrap();
+        let mut answer = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::ContentDelta(d) = ev {
+                answer.push_str(&d);
+            }
+        }
+        assert_eq!(answer, "ok");
+        assert_eq!(chat_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            compact_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "compaction must run at most once even when transient HTTP errors trigger retries"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_fim_posts_to_beta_completions_and_records_usage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let seen_req = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_srv = seen_req.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                *seen_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body = r#"{"choices":[{"text":"    if a <= 1: return a\n"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = LlmClient::new(Config {
+            base_url: addr,
+            api_key: "test-key".to_string(),
+            model: "deepseek-flash".to_string(),
+            ..Config::default()
+        });
+        let out = client
+            .complete_fim("def fib(a):\n", "    return fib(a-1) + fib(a-2)\n", 128, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out, "    if a <= 1: return a\n");
+        let raw = seen_req.lock().unwrap();
+        assert!(raw.starts_with("POST /beta/completions "), "{raw}");
+        assert!(raw.contains("\"suffix\":\"    return fib(a-1) + fib(a-2)\\n\""), "{raw}");
+        assert_eq!(client.spend().usage.total_tokens, 20);
     }
 }

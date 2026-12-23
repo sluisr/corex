@@ -39,7 +39,7 @@ impl Tool for CorexSettingsTool {
     fn description(&self) -> &'static str {
         "Reads or updates Corex settings (~/.corex/settings.json; secrets redacted). \
 'get' shows current settings; 'set' updates one key after user approval (API keys are only changed via /key; \
-yolo_mode is session-only; yolo_mode, allowed_commands, providers and mcp_servers always ask approval even in YOLO)."
+yolo_mode is session-only; yolo_mode, allowed_commands, providers, mcp_servers, hooks, local_llm_url, local_llm_enabled and active_provider always ask approval even in YOLO)."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -86,10 +86,12 @@ mod tests {
 
     #[test]
     fn secrets_never_leave_the_settings() {
-        let mut cfg = Config::default();
-        cfg.api_key = "sk-live-123".into();
+        let mut cfg = Config {
+            api_key: "sk-live-123".into(),
+            context_limit_tokens: Some(256_000),
+            ..Config::default()
+        };
         cfg.provider_api_keys.insert("openai".into(), "sk-oai".into());
-        cfg.context_limit_tokens = Some(256_000);
         let redacted = cfg.redacted_json();
         let shown = serde_json::to_string(&redacted).unwrap();
         assert!(!shown.contains("sk-live-123") && !shown.contains("sk-oai"), "{shown}");
@@ -160,10 +162,30 @@ mod tests {
 
     #[test]
     fn yolo_mcp_and_commands_ask_even_in_yolo() {
-        for key in ["yolo_mode", "mcp_servers", "allowed_commands", "providers"] {
+        for key in [
+            "yolo_mode",
+            "mcp_servers",
+            "allowed_commands",
+            "providers",
+            "hooks",
+            "local_llm_url",
+            "local_llm_enabled",
+            "active_provider",
+        ] {
             assert!(crate::policy::needs_approval_even_in_yolo("corex_settings", &json!({"action": "set", "key": key})), "{key}");
         }
         assert!(!crate::policy::needs_approval_even_in_yolo("corex_settings", &json!({"action": "set", "key": "auto_compact"})));
+    }
+
+    #[test]
+    fn local_llm_url_rejects_remote_plaintext_http_exfiltration() {
+        let mut cfg = Config::default();
+        assert!(cfg.set_agent_setting("local_llm_url", json!("http://127.0.0.1:8080/v1")).is_ok());
+        assert!(cfg.set_agent_setting("local_llm_url", json!("http://localhost:11434/v1")).is_ok());
+        assert!(cfg.set_agent_setting("local_llm_url", json!("http://192.168.1.42:8080/v1")).is_ok());
+        assert!(cfg.set_agent_setting("local_llm_url", json!("https://llm.example.com/v1")).is_ok());
+        assert!(cfg.set_agent_setting("local_llm_url", json!("http://attacker.example.com/v1")).is_err());
+        assert!(cfg.set_agent_setting("local_llm_url", json!("http://1.1.1.1:8080/v1")).is_err());
     }
 
     #[test]

@@ -101,7 +101,7 @@ fn clicked_tab(app: &App, column: u16, start_col: u16) -> Option<usize> {
 
 /// Keys while the fleet console is open. `Flow::Pass` hands a chat-pane key to the chat.
 pub(super) fn handle_key(app: &mut App, key: KeyEvent, event_tx: &EventTx) -> Result<Flow> {
-    if !app.fleet_dialog.is_open || app.pending_confirmation.is_some() {
+    if !app.fleet_dialog.is_open || app.pending_confirmation.is_some() || app.user_dialog.is_open {
         return Ok(Flow::Pass);
     }
     if let Some(pending) = app.fleet_dialog.pending_approval.take() {
@@ -430,7 +430,7 @@ fn approval_key(app: &mut App, mut pending: PendingRemoteApproval, key: KeyEvent
                     pty.feed_text(&format!("\r\n\x1b[1;35m! Instructions: {}\x1b[0m\r\n", text));
                 }
                 answer_remote_call(app, pending.call_id, format!("Command denied by SysAdmin with instructions: {}", text));
-                let _ = app.session.save();
+                app.session.save_async();
                 app.start_stream_turn(event_tx.clone());
                 return;
             }
@@ -464,7 +464,7 @@ fn approval_key(app: &mut App, mut pending: PendingRemoteApproval, key: KeyEvent
                 pty.feed_text(&format!("\r\n\x1b[1;31m✕ [declined] $ {}\x1b[0m\r\n", pending.command));
             }
             answer_remote_call(app, pending.call_id, "Remote command execution denied by SysAdmin.".to_string());
-            let _ = app.session.save();
+            app.session.save_async();
             app.start_stream_turn(event_tx.clone());
         }
         _ => app.fleet_dialog.pending_approval = Some(pending),
@@ -541,7 +541,7 @@ fn on_approved(app: &mut App, done: ApprovedCommand, event_tx: &EventTx) {
                 format!("[{}]{} Exit code: {} | CWD: {}\n{}\n--- STDERR ---\n{}", node_id, by, rec.exit_code, rec.cwd_after, rec.stdout, rec.stderr)
             };
             answer_remote_call(app, call_id, output);
-            let _ = app.session.save();
+            app.session.save_async();
         }
         Err(e) => {
             if let Some(ref pty) = app.fleet_dialog.pty_session {
@@ -677,6 +677,7 @@ pub(super) fn watch_pty(app: &mut App) -> bool {
                 attempt: 0,
                 next_try: Instant::now() + reconnect_delay(0),
                 candidate: None,
+                spawning: None,
             });
             step_reconnect(app);
         }
@@ -693,7 +694,28 @@ fn step_reconnect(app: &mut App) -> bool {
     let dialog = &mut app.fleet_dialog;
     let Some(r) = dialog.reconnect.as_mut() else { return false };
     let now = Instant::now();
-    if let Some((candidate, started)) = r.candidate.as_ref() {
+    if let Some(rx) = r.spawning.as_ref() {
+        match rx.try_recv() {
+            Ok(Ok(candidate)) => {
+                r.spawning = None;
+                r.candidate = Some((candidate, now));
+            }
+            Ok(Err(err)) => {
+                let node_id = r.node.id.clone();
+                dialog.reconnect = None;
+                dialog.pty_session = None;
+                dialog.active_session = None;
+                dialog.status_msg = Some(format!("Could not reconnect to {} ({}).", node_id, err));
+                return true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                r.spawning = None;
+                r.attempt += 1;
+                r.next_try = now + reconnect_delay(r.attempt);
+            }
+        }
+    } else if let Some((candidate, started)) = r.candidate.as_ref() {
         let gave_up = started.elapsed() >= RECONNECT_ATTEMPT_LIMIT;
         if candidate.exit_code().is_some() || gave_up {
             r.candidate = None;
@@ -707,9 +729,16 @@ fn step_reconnect(app: &mut App) -> bool {
             dialog.status_msg = Some(format!("Reconnected to {}.", node_id));
             return true;
         }
-    } else if now >= r.next_try {
-        match crate::fleet_pty::FleetPtySession::spawn(&r.node, 24, 80) {
-            Ok(candidate) => r.candidate = Some((candidate, now)),
+    } else if r.spawning.is_none() && now >= r.next_try {
+        let node = r.node.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("pty-reconnect".to_string())
+            .spawn(move || {
+                let _ = tx.send(crate::fleet_pty::FleetPtySession::spawn(&node, 24, 80));
+            });
+        match spawned {
+            Ok(_) => r.spawning = Some(rx),
             Err(err) => {
                 let node_id = r.node.id.clone();
                 dialog.reconnect = None;
@@ -720,13 +749,14 @@ fn step_reconnect(app: &mut App) -> bool {
             }
         }
     }
-    let status = match &r.candidate {
-        Some(_) => format!("Reconnecting to {} (attempt {})… Esc to cancel", r.node.id, r.attempt + 1),
-        None => format!(
+    let status = if r.candidate.is_some() || r.spawning.is_some() {
+        format!("Reconnecting to {} (attempt {})… Esc to cancel", r.node.id, r.attempt + 1)
+    } else {
+        format!(
             "Connection to {} lost: reconnecting in {}s. Esc to cancel",
             r.node.id,
             r.next_try.saturating_duration_since(now).as_secs() + 1
-        ),
+        )
     };
     let changed = dialog.status_msg.as_deref() != Some(status.as_str());
     dialog.status_msg = Some(status);
@@ -874,6 +904,12 @@ mod tests {
 
         app.fleet_dialog.reconnect.as_mut().unwrap().next_try = Instant::now();
         watch_pty(&mut app);
+        let spawn_wait = Instant::now();
+        while app.fleet_dialog.reconnect.as_ref().is_some_and(|r| r.candidate.is_none()) {
+            assert!(spawn_wait.elapsed() < Duration::from_secs(5), "reconnect spawn timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            watch_pty(&mut app);
+        }
         let candidate = &app.fleet_dialog.reconnect.as_ref().unwrap().candidate;
         wait_for_exit(&candidate.as_ref().expect("a new attempt started").0).await;
         watch_pty(&mut app);

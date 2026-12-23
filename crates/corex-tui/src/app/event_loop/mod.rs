@@ -88,14 +88,20 @@ pub async fn run_tui(mut app: App) -> Result<()> {
     let mut title_applied: Option<String> = None;
 
     let (event_tx, mut event_rx) = mpsc::channel::<(u64, StreamEvent)>(100);
+    let (elicit_tx, mut elicit_rx) = mpsc::unbounded_channel();
+    let _elicit_guard = corex_tools::mcp::McpElicitationGuard::install(elicit_tx);
 
     let mut last_tick = Instant::now();
     let mut last_draw = Instant::now();
+    let mut last_bg_poll = Instant::now() - Duration::from_secs(1);
+    let mut has_active_tasks = false;
     let mut needs_redraw = true;
     let mut stream_delta_pending = false;
     let mut prev_streaming = false;
     let mut prev_waiting_kind: Option<&'static str> = None;
     let mut streaming_started_at: Option<Instant> = None;
+
+    background::rehydrate_background_state(app.is_resumed_session);
 
     loop {
         #[cfg(unix)]
@@ -108,9 +114,20 @@ pub async fn run_tui(mut app: App) -> Result<()> {
         }
 
         app.poll_local_health_check();
+        app.persist_mode_if_changed();
         let _ = app.poll_mcp_tools();
         if app.poll_file_index() | app.poll_user_shell() {
             needs_redraw = true;
+        }
+        while let Ok(pending) = elicit_rx.try_recv() {
+            app.pending_mcp_elicitations.push_back(pending);
+            needs_redraw = true;
+        }
+        if !app.dialog_has_focus() && app.fleet_dialog.pending_approval.is_none() {
+            if let Some(pending) = app.pending_mcp_elicitations.pop_front() {
+                app.user_dialog.open_mcp_elicitation(pending);
+                needs_redraw = true;
+            }
         }
 
         app.tap_keyboard.resume_if_due(Instant::now(), &mut app.mouse_capture);
@@ -171,32 +188,39 @@ pub async fn run_tui(mut app: App) -> Result<()> {
         prev_waiting_kind = waiting_kind;
 
         if app.is_streaming && !prev_streaming {
-            streaming_started_at = Some(Instant::now());
+            streaming_started_at.get_or_insert_with(Instant::now);
         } else if !app.is_streaming && prev_streaming {
             if !now_waiting_user && app.in_flight_tool_calls == 0 {
                 let outcome = turn_finish_notification(&app.session.messages);
-                if let Some(started) = streaming_started_at.take() {
-                    if notify_on && started.elapsed() >= Duration::from_secs(10) {
-                        if let Some(msg) = outcome {
+                let still_working_in_bg =
+                    outcome == Some("Turn completed") && background::has_pending_agent_work(&app);
+                if !still_working_in_bg {
+                    let started = streaming_started_at.take();
+                    if let Some(msg) = outcome {
+                        let immediate_pause = msg == "Paused — waiting for your input";
+                        let long_enough = started.is_some_and(|s| s.elapsed() >= Duration::from_secs(10));
+                        if notify_on && (immediate_pause || long_enough) {
                             crate::app::terminal::notify_user(terminal.backend_mut(), "Corex", msg);
                         }
                     }
-                }
-                if outcome == Some("Turn completed") {
-                    corex_tools::hooks::spawn_stop_hooks(
-                        corex_tools::hooks::load_global_hooks(),
-                        app.workspace_dir.clone(),
-                    );
+                    if outcome == Some("Turn completed") {
+                        corex_tools::hooks::spawn_stop_hooks(
+                            corex_tools::hooks::load_global_hooks(),
+                            app.workspace_dir.clone(),
+                        );
+                    }
                 }
             }
         }
         prev_streaming = app.is_streaming;
 
-        if background::poll_background_work(&mut app, &event_tx) {
-            needs_redraw = true;
+        if last_bg_poll.elapsed() >= Duration::from_millis(100) || app.deferred_wakeup_at.is_some() {
+            if background::poll_background_work(&mut app, &event_tx) {
+                needs_redraw = true;
+            }
+            has_active_tasks = background::has_active_tasks(&app);
+            last_bg_poll = Instant::now();
         }
-
-        let has_active_tasks = background::has_active_tasks(&app);
         if app.step_scroll() {
             needs_redraw = true;
         }
@@ -275,7 +299,7 @@ pub async fn run_tui(mut app: App) -> Result<()> {
         let stream_tick = stream_delta_pending && last_draw.elapsed() >= Duration::from_millis(16);
         // A running task changes nothing on screen by itself; once a second covers what it may show.
         let task_tick = (has_active_tasks && last_draw.elapsed() >= Duration::from_secs(1))
-            || (app.tasks_dialog.is_open && last_draw.elapsed() >= Duration::from_millis(250));
+            || ((app.tasks_dialog.is_open || app.agents_dialog.is_open) && last_draw.elapsed() >= Duration::from_millis(250));
         let anim_tick = (app.is_streaming || app.is_compacting() || app.is_checking_balance || is_animating)
             && last_draw.elapsed() >= tick_rate;
         if needs_redraw || stream_tick || anim_tick || task_tick || pty_dirty {
@@ -416,6 +440,7 @@ fn turn_finish_notification(messages: &[corex_core::types::Message]) -> Option<&
     match last.role.as_str() {
         "assistant" if !text.ends_with("*(interrupted)*") => Some("Turn completed"),
         "system" if text.starts_with("Error:") => Some("Turn failed"),
+        "system" if text.starts_with("Paused ") => Some("Paused — waiting for your input"),
         _ => None,
     }
 }
@@ -448,7 +473,7 @@ async fn dispatch_terminal_event(app: &mut App, ev: Event, event_tx: &EventTx, t
         Event::FocusLost => {
             app.mouse_down_time = None;
             app.mouse_down_pos = None;
-            app.cancel_drag();
+            app.on_focus_lost();
         }
         Event::Mouse(mouse) => handle_mouse(app, mouse, terminal).await,
         Event::Key(key) if key.kind == KeyEventKind::Press => return handle_key(app, key, event_tx, terminal).await,
@@ -507,6 +532,7 @@ async fn handle_key_inner(
     offer!(dialogs::auth_key(app, key));
     offer!(dialogs::session_key(app, key));
     offer!(dialogs::tasks_key(app, key));
+    offer!(dialogs::agents_key(app, key));
     offer!(dialogs::settings_key(app, key));
     offer!(fleet::handle_key(app, key, event_tx)?);
     offer!(model_key(app, key));
@@ -584,6 +610,7 @@ fn early_key(app: &mut App, key: KeyEvent) -> Flow {
         || app.auth_dialog.is_open
         || app.session_dialog.is_open
         || app.tasks_dialog.is_open
+        || app.agents_dialog.is_open
         || app.settings_dialog.is_open
         || app.model_dialog.is_open
         || app.pending_confirmation.is_some()
@@ -610,6 +637,7 @@ fn early_key(app: &mut App, key: KeyEvent) -> Flow {
     }
 
     if app.is_checking_balance && !modal_open && key.code == KeyCode::Esc {
+        app.balance_gen = app.balance_gen.wrapping_add(1);
         app.is_checking_balance = false;
         app.clear_status();
         if let Some(idx) = app.pending_balance_msg_index.take() {
@@ -617,6 +645,21 @@ fn early_key(app: &mut App, key: KeyEvent) -> Flow {
                 app.invalidate_message_cache();
             }
         }
+        return Flow::Handled;
+    }
+
+    if app.btw_rx.is_some()
+        && !modal_open
+        && !esc_for_prompt
+        && (key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && is_ctrl))
+    {
+        if let Some(token) = app.btw_cancel.take() {
+            token.cancel();
+        }
+        app.btw_rx = None;
+        app.clear_status();
+        app.session.add_message(Message::system("BTW side question cancelled."));
+        app.invalidate_message_cache();
         return Flow::Handled;
     }
     Flow::Pass
@@ -637,6 +680,10 @@ fn global_hotkey(app: &mut App, key: KeyEvent, terminal: Option<&mut Tui>) -> Re
         let is_recent = app.last_ctrl_c_press.is_some_and(|i| i.elapsed() <= Duration::from_secs(2));
         if is_recent {
             return Ok(Flow::Quit);
+        }
+        if !app.mouse_capture && app.promote_terminal_selection() {
+            app.last_ctrl_z_press = None;
+            return Ok(Flow::Handled);
         }
         app.last_ctrl_c_press = Some(Instant::now());
         app.last_ctrl_z_press = None;
@@ -908,7 +955,92 @@ mod narrow_screens {
             super::turn_finish_notification(&[Message::assistant("partial *(interrupted)*".to_string(), None)]),
             None
         );
+        assert_eq!(
+            super::turn_finish_notification(&[Message::system("Paused after 50 autonomous tool turns".to_string())]),
+            Some("Paused — waiting for your input")
+        );
         assert_eq!(super::turn_finish_notification(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn mcp_elicitation_y_n_keys_and_integer_validation() {
+        use corex_tools::mcp::{McpElicitationAction, McpElicitationRequest, PendingMcpElicitation};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new(
+            corex_core::client::LlmClient::new(corex_core::config::Config::default()),
+            std::path::PathBuf::from("/tmp"),
+            false,
+        );
+        app.auth_dialog.close();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+
+        // 1. Accept/Decline elicitation: pressing 'y' selects Accept (0), never a phantom custom row.
+        let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+        app.user_dialog.open_mcp_elicitation(PendingMcpElicitation {
+            request: McpElicitationRequest {
+                server_name: "cua".into(),
+                message: "Allow action?".into(),
+                requested_schema: None,
+                url: None,
+            },
+            reply: reply_tx,
+        });
+        assert!(!app.user_dialog.questions[0].allow_custom);
+        app.user_dialog.selected[0] = 1; // Start on Decline
+        super::dialogs::ask_user_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &tx,
+        );
+        assert_eq!(app.user_dialog.selected[0], 0);
+        super::dialogs::ask_user_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+        );
+        let resp = reply_rx.try_recv().expect("reply delivered");
+        assert_eq!(resp.action, McpElicitationAction::Accept);
+
+        // 2. Integer schema field rejects non-numeric text on Enter and accepts valid integer.
+        let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+        app.user_dialog.open_mcp_elicitation(PendingMcpElicitation {
+            request: McpElicitationRequest {
+                server_name: "cua".into(),
+                message: "Set retries".into(),
+                requested_schema: Some(serde_json::json!({
+                    "type": "object",
+                    "required": ["retries"],
+                    "properties": {
+                        "retries": { "type": "integer" }
+                    }
+                })),
+                url: None,
+            },
+            reply: reply_tx,
+        });
+        app.user_dialog.text_input[0] = "abc".to_string();
+        super::dialogs::ask_user_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+        );
+        assert!(app.user_dialog.is_open, "invalid integer must block submission");
+        assert!(app.user_dialog.validation_error.is_some());
+
+        app.user_dialog.text_input[0] = "42".to_string();
+        super::dialogs::ask_user_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+        );
+        assert!(!app.user_dialog.is_open);
+        let resp = reply_rx.try_recv().expect("typed reply delivered");
+        assert_eq!(resp.action, McpElicitationAction::Accept);
+        assert_eq!(
+            resp.content.as_ref().and_then(|m| m.get("retries")),
+            Some(&serde_json::json!(42))
+        );
     }
 
 }
