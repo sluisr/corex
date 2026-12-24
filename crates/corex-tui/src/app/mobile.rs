@@ -99,14 +99,15 @@ impl TapKeyboardGate {
 /// Lines the feed moves per wheel event. Termux sends one event per text row the finger travels,
 /// so one line each keeps the chat under the finger; a desktop wheel notch is one event for three lines.
 
-/// Outside tmux on desktop, mouse reporting starts off so the terminal itself handles native
-/// selection and copying (just like a normal terminal). Inside tmux (where alternate-screen wheel
-/// events need mouse reporting) and on Android/Termux, it starts on. `COREX_MOUSE` overrides both.
+/// Mouse reporting stays on by default so the mouse wheel scrolls the chat feed (instead of
+/// terminals translating the wheel into Up/Down arrow keys that cycle prompt history on the
+/// alternate screen), drags select and copy cleanly, and clicks open links/copy blocks.
+/// `COREX_MOUSE=0` or `F2`/`/mouse` disables it on demand; Shift+drag always uses the terminal's
+/// native selection.
 pub(crate) fn mouse_capture_enabled() -> bool {
-    if let Ok(v) = std::env::var("COREX_MOUSE") {
-        return !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no" | "off");
-    }
-    std::env::var_os("TMUX").is_some() || is_android_or_termux()
+    std::env::var("COREX_MOUSE")
+        .map(|v| !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true)
 }
 
 /// Longest gap between two bare arrows that still counts as one finger swipe.

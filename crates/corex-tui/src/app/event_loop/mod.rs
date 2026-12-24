@@ -67,10 +67,11 @@ pub async fn run_tui(mut app: App) -> Result<()> {
     let mut stdout = stdout();
     // Clear any stale mouse mode left by a previously killed session before starting.
     let _ = stdout.write_all(MOUSE_REPORTING_OFF.as_bytes());
-    let _ = stdout.write_all(crate::app::terminal::WHEEL_AS_ARROWS_OFF.as_bytes());
     let title_enabled = crate::app::terminal::window_title_enabled();
     crate::app::terminal::save_title(&mut stdout);
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste, EnableFocusChange)?;
+    let _ = stdout.write_all(crate::app::terminal::WHEEL_AS_ARROWS_OFF.as_bytes());
+    let _ = stdout.flush();
     let _guard = TerminalGuard;
 
     // Closing the terminal window (SIGHUP), `kill` (SIGTERM), quit (SIGQUIT), or suspend (SIGTSTP/SIGCONT)
@@ -135,12 +136,12 @@ pub async fn run_tui(mut app: App) -> Result<()> {
         // Reconcile terminal mouse reporting with the app state (COREX_MOUSE or F2).
         if app.mouse_capture != mouse_capture_applied {
             let out = terminal.backend_mut();
-            let codes = if app.mouse_capture {
-                MOUSE_REPORTING_ON
+            if app.mouse_capture {
+                let _ = out.write_all(MOUSE_REPORTING_ON.as_bytes());
             } else {
-                MOUSE_REPORTING_OFF
-            };
-            let _ = out.write_all(codes.as_bytes());
+                let _ = out.write_all(MOUSE_REPORTING_OFF.as_bytes());
+                let _ = out.write_all(crate::app::terminal::WHEEL_AS_ARROWS_OFF.as_bytes());
+            }
             let _ = out.flush();
             mouse_capture_applied = app.mouse_capture;
             needs_redraw = true;

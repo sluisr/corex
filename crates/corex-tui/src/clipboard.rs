@@ -82,7 +82,7 @@ pub fn copy(text: &str) -> Result<Route, String> {
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
         && pipe_to("wl-copy", &["--type", "text/plain;charset=utf-8"], text).is_ok()
     {
-        if std::env::var_os("TMUX").is_some() && text.len() <= 100_000 {
+        if terminal_accepts_osc52() && text.len() <= 100_000 {
             let _ = write_osc52(text);
         }
         return Ok(Route::Wayland);
@@ -92,7 +92,7 @@ pub fn copy(text: &str) -> Result<Route, String> {
         && (pipe_to("xclip", &["-selection", "clipboard"], text).is_ok()
             || pipe_to("xsel", &["--clipboard", "--input"], text).is_ok())
     {
-        if std::env::var_os("TMUX").is_some() && text.len() <= 100_000 {
+        if terminal_accepts_osc52() && text.len() <= 100_000 {
             let _ = write_osc52(text);
         }
         return Ok(Route::X11);
@@ -561,6 +561,18 @@ fn reap(mut child: Child) {
     std::thread::spawn(move || {
         let _ = child.wait();
     });
+}
+
+/// Terminals known to apply OSC 52 directly through their focused window seat (complementing
+/// `wl-copy`/`xclip` so clipboard writes never race Wayland focus or leave stale daemons).
+fn terminal_accepts_osc52() -> bool {
+    std::env::var_os("TMUX").is_some()
+        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("WEZTERM_PANE").is_some()
+        || std::env::var_os("ALACRITTY_WINDOW_ID").is_some()
+        || std::env::var("TERM")
+            .is_ok_and(|t| t.contains("kitty") || t.contains("foot") || t.contains("ghostty") || t.contains("alacritty"))
 }
 
 /// Emits the OSC 52 clipboard sequence.

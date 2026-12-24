@@ -205,7 +205,7 @@ cx --yolo-all    # YOLO All
 |:--- | :--- |
 |`/info` | Version, author credits, official links, and session telemetry (aliases: `/about`, `/author`, `/credits`) |
 |`/update` | Check for updates, or apply in-place atomically (`/update apply` / `/update force`) |
-|`/mouse` | Toggle mouse capture (also F2). Off by default outside tmux so the terminal emulator handles selection and copy natively (with clean line endings); on by default inside tmux and Termux so the wheel scrolls the chat. `COREX_MOUSE=1` or `0` overrides the default |
+|`/mouse` | Toggle mouse capture (also F2). On by default so the mouse wheel always scrolls the chat, clicks open links/copy blocks, and drags select & copy cleanly (`Ctrl+C` clears highlight, Shift+drag uses the terminal's own selection). Off, the terminal handles the mouse directly (`COREX_MOUSE=0` starts off) |
 |`/keyboard` | Termux / Android: pause mouse reporting for a few seconds so the next tap raises the soft keyboard |
 |`/help` | Show keyboard shortcuts and command list |
 |`/settings` | Open the tabbed settings panel (Display presets, logs, diffs, thinking, context limits, alerts; alias: `/config`) |
